@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Mahorabot",
+  "version": "1.0.0",
+  "description": "Side strip for Krillion Puffer Party. Scrapes the web for the category, plus a “category krillion” search for extra ideas.",
+  "permissions": ["storage"],
+  "host_permissions": ["https://*/*", "http://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Toggle Mahorabot",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "toggle-panel": {
+      "suggested_key": { "default": "Alt+Shift+M" },
+      "description": "Show or hide the Mahorabot strip"
+    },
+    "refresh-scrape": {
+      "suggested_key": { "default": "Alt+Shift+R" },
+      "description": "Scrape the current category again"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://krillion.io/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["icons/*.png"],
+      "matches": ["https://krillion.io/*"]
+    }
+  ]
+}
