@@ -13,48 +13,60 @@ Chrome extension for [Krillion Puffer Party](https://krillion.io/party). A narro
    ```
 
 3. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select the `krillbot` folder.
-4. Start Ollama (below) if you want answers without an API key.
+4. Start Ollama, Strata, or both (below). The strip lets you pick the one that is connected.
 5. Open a Puffer Party room. Click the toolbar wheel, or press **Alt+Shift+M**, to show the strip.
 6. API keys stay in that browser. Paste them again on the new laptop if you use them. They are not in the git repo.
 
 After any update, pull, then click **Reload** on the extension card and refresh the Krillion tab. An old tab shows “Extension context invalidated” until you refresh it.
 
-## Ollama
+## Local model
 
-The bot calls `http://127.0.0.1:11434`. With no saved key ready, the fast pass and the deeper pass each send one request there.
+Under **Advanced Settings**, one answer source is selected at a time.
 
-On Linux x86_64, from the repo:
+**Waves** tries four steps, and stops as soon as one of them has answers:
+
+1. The published sheets. Those are the [KrillionHQ Daily Dive dataset](https://github.com/StruggleYang/krillion-dataset) (CC BY 4.0) and the full dated lists on krilliongame.com.
+2. The library, for a category the sheets do not have.
+3. A saved key, or Ollama or Strata when one is connected.
+4. An open model. This step runs only when the three above have nothing.
+
+**Ollama** or **Strata** asks only that model. A model that is not running is grayed out.
+
+Ollama listens on `http://127.0.0.1:11434`. On Linux x86_64, from the repo:
 
 ```bash
 ./setup-ollama.sh
 ```
 
-That needs `curl`, `tar`, and `zstd`. It installs Ollama into your home directory, starts it on port 11434, and pulls `qwen2.5:3b`. Run it again any time; it leaves an existing install in place.
+That installs Ollama into your home directory and pulls `qwen2.5:3b`. On Windows or macOS, install it from [ollama.com](https://ollama.com) and run `ollama pull qwen2.5:3b`. The fast pass uses the smallest installed chat model, and the deeper pass uses the largest.
 
-On Windows or macOS, install Ollama from [ollama.com](https://ollama.com), then:
+Strata listens on `http://127.0.0.1:8080` with the model id `strata`. It needs a supported GPU and a working driver. On Linux or macOS:
 
 ```bash
-ollama pull qwen2.5:3b
+./setup-strata.sh
 ```
 
-Leave the Ollama app running. The extension looks for whatever chat models are installed. The fast pass uses the smallest, and the deeper pass uses the largest. With only `qwen2.5:3b`, both passes use that model.
+On Windows, install from the [Strata releases](https://github.com/Niko1221/Strata/releases/latest) and start the server on port 8080. Thinking is turned off for these requests so the reply is the answer list.
 
 ## Modes
 
-- **Base Form** types the next answer from plankton through krillion. It sends only while the puffer faces you, then types the next one.
-- **Adapted Mode** does the same with deep cuts and krillions, a bit faster.
+- **Base Form** mixes the tier it is on with a few answers from the next tier up. Too Clever is not one of those tiers. It sends only while the puffer faces you, then types the next one.
+- **Adapted Mode** sends deep cuts from the shortest to the longest, then krillions the same way, a bit faster.
 - **Ten Shadows** shows up to five answers for the tier you clicked last. Clicking one fills the box. You press send.
 
-**Alt+Shift+R**, or the Refresh button, scrapes the current category again.
+**Next game** is one choice. When the round ends, the bot clicks that button. Next round clicks Play again, which a 1v1 labels Rematch. New table clicks New table, which a 1v1 labels New opponent. Exit leaves the table.
 
-The library at the bottom of the strip keeps words said in rounds you have played. A wrong answer, shown with an orange strikethrough, is dropped.
+**Alt+Shift+R**, or the ↻ button in the header, scrapes the current category again.
+
+Heard answers are still saved and used when a category is missing from the sheets. A wrong answer is dropped. The strip does not list them.
 
 ## Answer sources
 
-Each category makes two requests: one for the fast answers, then one for the rarer ones. A saved key is used only when it is off cooldown. Otherwise the bot uses Ollama, then a free host.
+A saved key is used only when it is off cooldown. Waves moves on when a step has no answers or the request errors. An open model is the last step.
 
-Optional keys on the strip:
+Ollama, Strata, and the optional keys are under **Advanced Settings** on the strip:
 
 - Gemini, from [aistudio.google.com/apikey](https://aistudio.google.com/apikey)
 - Groq, from [console.groq.com](https://console.groq.com). The free plan is about 10 requests a minute and 100 a day per model.
 - Mistral, from [console.mistral.ai](https://console.mistral.ai). A free Mistral account cannot call the API until billing is turned on.
+- OpenAI, from [platform.openai.com/api-keys](https://platform.openai.com/api-keys). Waves uses `gpt-4.1-mini` for quick answers and `gpt-4.1` for long answers.

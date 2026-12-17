@@ -1,7 +1,24 @@
 importScripts("scrape.js");
 
+async function localUp(url) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(400) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.type !== "scrape") return;
+  if (!message) return;
+  if (message.type === "locals") {
+    Promise.all([
+      localUp("http://127.0.0.1:11434/api/tags"),
+      localUp("http://127.0.0.1:8080/health"),
+    ]).then(([ollama, strata]) => sendResponse({ ollama, strata }));
+    return true;
+  }
+  if (message.type !== "scrape") return;
   chrome.storage.local
     .get("mahora")
     .then((stored) => {
@@ -10,6 +27,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         gemini: saved.geminiKey,
         groq: saved.groqKey,
         mistral: saved.mistralKey,
+        openai: saved.openaiKey,
+        local: saved.local,
+        engine: message.engine || "",
       }, message.phase || "fast", message.avoid || []);
     })
     .then((pack) => sendResponse(pack))

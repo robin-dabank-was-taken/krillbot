@@ -768,10 +768,25 @@ async function askOneFree(kind, question, timeoutMs) {
   return completeFree(target, question, timeoutMs);
 }
 
+const STRATA = "http://127.0.0.1:8080";
+let strataUp = null;
+let strataChecked = 0;
 let ollamaModels = null;
 let ollamaChecked = 0;
 
-// Local server from setup-ollama.sh. Fast uses the smallest installed chat model.
+async function strataReady() {
+  const now = Date.now();
+  if (strataUp !== null && now - strataChecked < 20000) return strataUp;
+  strataChecked = now;
+  try {
+    const response = await fetch(STRATA + "/health", { signal: AbortSignal.timeout(400) });
+    strataUp = response.ok;
+  } catch {
+    strataUp = false;
+  }
+  return strataUp;
+}
+
 async function ollamaModel(kind) {
   const now = Date.now();
   if (now - ollamaChecked > 20000) {
@@ -807,6 +822,23 @@ async function askOllama(kind, question) {
   return { sent: true, tiers: result.ok ? result.tiers : emptyTiers(), source: "Ollama" };
 }
 
+async function askStrata(kind, question) {
+  if (!(await strataReady())) return null;
+  const result = await completeChat({
+    url: STRATA + "/v1/chat/completions",
+    model: "strata",
+    reasoning: "none",
+    temperature: kind === "fast" ? 0.2 : 0.4,
+    maxTokens: kind === "fast" ? 240 : 500,
+  }, question, kind === "fast" ? 12000 : 20000);
+  return { sent: true, tiers: result.ok ? result.tiers : emptyTiers(), source: "Strata" };
+}
+
+async function askLocal(engine, kind, question) {
+  if (engine === "strata") return askStrata(kind, question);
+  return askOllama(kind, question);
+}
+
 async function askFast(prompt, topic, keys) {
   const question = fastQuestion(prompt, topic);
   const saved = await askSaved(keys, question, "fast");
@@ -814,7 +846,7 @@ async function askFast(prompt, topic, keys) {
     if (tiersReady(saved.tiers, ["plankton", "schooler"], 1)) return saved;
     throw new Error("Fast answers did not come back.");
   }
-  const local = await askOllama("fast", question);
+  const local = await askLocal(keys.local, "fast", question);
   if (local && local.sent) {
     if (tiersReady(local.tiers, ["plankton", "schooler"], 1)) return local;
     throw new Error("Fast answers did not come back.");
@@ -853,6 +885,16 @@ function savedModels(keys, kind) {
       models: kind === "fast" ? ["openai/gpt-oss-20b"] : ["openai/gpt-oss-120b"],
       rpm: 10,
       rpd: 100,
+    });
+  }
+  if (keys && keys.openai) {
+    list.push({
+      name: "OpenAI",
+      url: "https://api.openai.com/v1/chat/completions",
+      key: keys.openai,
+      models: kind === "fast" ? ["gpt-4.1-mini"] : ["gpt-4.1"],
+      rpm: 0,
+      rpd: 0,
     });
   }
   if (keys && keys.mistral) {
@@ -906,11 +948,11 @@ async function askSaved(keys, question, kind, avoid) {
   try {
     const result = await askBearer(provider.url, model, provider.key, question, 8000, kind === "fast" ? 400 : 800);
     if (result.holdMs) coolKey(provider.name, model, provider.key, result.holdMs);
-    const picked = kind === "fast" ? result.tiers : rareTiers(result.tiers, avoid);
+    const picked = kind === "think" ? rareTiers(result.tiers, avoid) : result.tiers;
     return { sent: true, tiers: picked, source: provider.name };
   } catch (error) {
     holdKey(provider.name, provider.models, model, provider.key, error);
-    return { sent: true, tiers: emptyTiers(), source: provider.name };
+    return { sent: true, limited: !!(error && (error.limited || error.status === 429 || error.status === 402)), tiers: emptyTiers(), source: provider.name };
   }
 }
 
@@ -944,8 +986,8 @@ async function askGeminiOnce(apiKey, question) {
     const posted = await geminiPost(apiKey, model, question, 700);
     if (posted.skipped) return null;
     return { sent: true, tiers: parseAiTiers(posted.raw) };
-  } catch {
-    return { sent: true, tiers: emptyTiers() };
+  } catch (error) {
+    return { sent: true, limited: !!(error && (error.limited || error.status === 429)), tiers: emptyTiers() };
   }
 }
 
@@ -962,8 +1004,8 @@ async function askThink(prompt, topic, avoid, keys) {
   }
   const saved = await askSaved(keys, question, "think", avoid);
   if (saved && saved.sent) return finish(saved.tiers, saved.source);
-  const local = await askOllama("think", question);
-  if (local && local.sent) return finish(local.tiers, "Ollama");
+  const local = await askLocal(keys.local, "think", question);
+  if (local && local.sent) return finish(local.tiers, local.source);
   const result = await askOneFree("think", question, 8000);
   if (result.ok) return finish(result.tiers, "Thought");
   throw new Error(result.limited ? "Deeper answers are rate limited. Hit Refresh in a few seconds." : "The deeper pass did not come back.");
@@ -1159,9 +1201,504 @@ function keysOf(value) {
       gemini: String(value.gemini || "").trim(),
       groq: String(value.groq || "").trim(),
       mistral: String(value.mistral || "").trim(),
+      openai: String(value.openai || "").trim(),
+      local: value.local === "strata" || value.local === "ollama" || value.local === "waves" ? value.local : "waves",
+      engine: value.engine === "strata" || value.engine === "ollama" ? value.engine : "",
     };
   }
-  return { gemini: String(value || "").trim(), groq: "", mistral: "" };
+  return { gemini: String(value || "").trim(), groq: "", mistral: "", openai: "", local: "waves", engine: "" };
+}
+
+function modelQuestion(prompt, topic) {
+  return [
+    "JSON only. Keys obvious, familiar, uncommon, specialist, obscure. Four real unique answers each. No explanation.",
+    "obvious = what almost everyone says first. familiar = still well known.",
+    "uncommon = real but uncommon. specialist = specialist knowledge.",
+    "obscure = real and very obscure. Never put a famous answer in obscure.",
+    "Every answer must be a valid response to the prompt. Do not copy the key names.",
+    "Category: " + topic + ". Prompt: " + prompt + ".",
+  ].join(" ");
+}
+
+async function askQuick(prompt, topic, keys) {
+  const question = fastQuestion(prompt, topic);
+  const saved = await askSaved(keys, question, "fast");
+  if (saved && saved.sent && !saved.limited && tiersReady(saved.tiers, ["plankton", "schooler"], 1)) return saved;
+  if (saved && saved.sent && !saved.limited) return { tiers: saved.tiers || emptyTiers(), source: saved.source, missed: true };
+  const result = await askOneFree("fast", question, 8000);
+  if (result.ok && tiersReady(result.tiers, ["plankton", "schooler"], 1)) return { tiers: result.tiers, source: "Quick" };
+  return { tiers: emptyTiers(), limited: !!(saved && saved.limited) || !!result.limited || !!result.skipped, missed: true };
+}
+
+async function askLong(prompt, topic, avoid, keys) {
+  const question = thinkQuestion(prompt, topic, avoid);
+  let limited = false;
+  if (keys.gemini) {
+    const gemini = await askGeminiOnce(keys.gemini, question);
+    if (gemini && gemini.sent && !gemini.limited) {
+      const rare = rareTiers(gemini.tiers, avoid);
+      if (tierCount(rare) > 0) return { tiers: rare, source: "Gemini" };
+      return { tiers: emptyTiers(), missed: true };
+    }
+    if (gemini && gemini.limited) limited = true;
+  }
+  const saved = await askSaved(keys, question, "think", avoid);
+  if (saved && saved.sent && !saved.limited) {
+    if (tierCount(saved.tiers) > 0) return saved;
+    return { tiers: emptyTiers(), missed: true };
+  }
+  if (saved && saved.limited) limited = true;
+  const result = await askOneFree("think", question, 8000);
+  if (result.ok) {
+    const rare = rareTiers(result.tiers, avoid);
+    if (tierCount(rare) > 0) return { tiers: rare, source: "Long" };
+  }
+  return { tiers: emptyTiers(), limited: limited || !!result.limited || !!result.skipped, missed: true };
+}
+
+const SHEET_HISTORY = "https://raw.githubusercontent.com/StruggleYang/krillion-dataset/main/data/krillion_dives.json";
+const SHEET_INDEX = "https://krilliongame.com/data/v2/search/prompts.json";
+const SHEET_TIER = {
+  plankton: "plankton",
+  schooler: "schooler",
+  rare: "rare",
+  "deep cut": "deepcut",
+  deepcut: "deepcut",
+  krillion: "krillion",
+  "one in a krillion": "krillion",
+};
+let sheetBank = null;
+let sheetAt = 0;
+
+function sheetKey(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.!?]+$/, "")
+    .toLowerCase();
+}
+
+function sheetAllows(rule) {
+  const letter = String(rule || "").match(/^contains the letter ([a-z])$/);
+  if (letter) return (value) => value.toLowerCase().includes(letter[1]);
+  const rules = {
+    "is one word": (value) => /^\p{L}+$/u.test(value),
+    "has exactly two words": (value) => /^\p{L}+ \p{L}+$/u.test(value),
+    "has three or more words": (value) => /^\p{L}+(?: \p{L}+){2,}$/u.test(value),
+    "starts with a consonant": (value) => /^[b-df-hj-np-tv-z]/i.test(value),
+    "starts with a vowel": (value) => /^[aeiou]/i.test(value),
+    "ends with a vowel": (value) => /[aeiou]$/i.test(value),
+    "begins with a-m": (value) => /^[a-m]/i.test(value),
+    "begins with n-z": (value) => /^[n-z]/i.test(value),
+    "contains a number": (value) => /[0-9]/.test(value),
+    "contains a space": (value) => value.includes(" "),
+    "contains a hyphen": (value) => value.includes("-"),
+    "has at least 8 characters": (value) => value.replace(/[^\p{L}\p{N}]/gu, "").length >= 8,
+    "has at least 12 characters": (value) => value.replace(/[^\p{L}\p{N}]/gu, "").length >= 12,
+    "has fewer than 8 characters": (value) => value.length < 8,
+  };
+  const text = String(rule || "").replace(/[–—]/g, "-");
+  return rules[text] || null;
+}
+
+function sheetQuery(question) {
+  const key = sheetKey(question);
+  const match = key.match(/^(.+) \(answer ([^()]+)\)$/);
+  if (!match) return { key, allows: null };
+  const allows = sheetAllows(match[2]);
+  if (!allows) return { key, allows: null };
+  return { key: sheetKey(match[1]), allows };
+}
+
+function keepSheetName(list, seen, name) {
+  const text = String(name || "").replace(/\s+/g, " ").trim();
+  const key = norm(text);
+  if (!key || text.length < 2 || text.length > 60 || seen.has(key)) return;
+  seen.add(key);
+  list.push(text);
+}
+
+function blankSheet() {
+  const tiers = emptyTiers();
+  tiers.seen = new Set();
+  return tiers;
+}
+
+function addSheetPick(tiers, id, name) {
+  if (!id || !tiers[id]) return;
+  keepSheetName(tiers[id], tiers.seen, name);
+}
+
+function sheetRef(date, id, kind) {
+  const tiers = blankSheet();
+  return { date: date || "", id: id || "", kind: kind || "", tiers, full: null, miss: false };
+}
+
+function addSheetRow(ref, id, name) {
+  addSheetPick(ref.tiers, id, name);
+}
+
+function rememberSheet(bank, key, ref) {
+  if (!key) return;
+  const previous = bank.get(key);
+  if (!previous) {
+    bank.set(key, ref);
+    return;
+  }
+  if (!previous.date && ref.date) {
+    previous.date = ref.date;
+    previous.id = ref.id;
+    previous.kind = ref.kind;
+  }
+  if (ref.text && !previous.text) previous.text = ref.text;
+  for (const id of MAHORA_TIERS) {
+    for (const name of ref.tiers[id] || []) addSheetPick(previous.tiers, id, name);
+  }
+}
+
+function scoreTier(tier, score) {
+  const named = sheetKey(tier);
+  if (named === "too clever" || named === "tooclever") return "";
+  const id = SHEET_TIER[named];
+  if (id) return id;
+  const value = Number(score);
+  if (value === 15) return "";
+  if (value >= 100) return "krillion";
+  if (value >= 85) return "deepcut";
+  if (value >= 60) return "rare";
+  if (value >= 30) return "schooler";
+  if (value >= 10) return "plankton";
+  return "";
+}
+
+function capSheetNames(tiers) {
+  const next = emptyTiers();
+  const seen = new Set();
+  for (const id of MAHORA_TIERS) {
+    for (const name of (tiers && tiers[id]) || []) {
+      if (next[id].length >= 12) break;
+      keepSheetName(next[id], seen, name);
+    }
+  }
+  return next;
+}
+
+function bucketSelections(rows) {
+  const clean = [];
+  for (const row of rows || []) {
+    if (!Array.isArray(row)) continue;
+    const name = String(row[0] || "").replace(/\s+/g, " ").trim();
+    const count = Number(row[1]);
+    if (!name || name.length > 60 || !Number.isFinite(count) || count < 1) continue;
+    clean.push({ name, count });
+  }
+  clean.sort((a, b) => a.count - b.count || a.name.localeCompare(b.name));
+  const tiers = emptyTiers();
+  const seen = new Set();
+  const bands = ["krillion", "deepcut", "rare", "schooler", "plankton"];
+  const picks = clean.length > 60
+    ? [...clean.slice(0, 36), ...clean.slice(-24)]
+    : clean;
+  const width = Math.max(1, Math.ceil(picks.length / bands.length));
+  bands.forEach((id, index) => {
+    const slice = picks.slice(index * width, (index + 1) * width);
+    for (const item of slice) {
+      if (tiers[id].length >= 12) break;
+      keepSheetName(tiers[id], seen, item.name);
+    }
+  });
+  return tiers;
+}
+
+function bucketScored(rows) {
+  const tiers = emptyTiers();
+  const seen = new Set();
+  for (const row of rows || []) {
+    const name = row && (row.answer || row[0]);
+    const tier = row && (row.tier || row[1]);
+    const score = row && (row.score || row[2]);
+    const id = scoreTier(tier, score);
+    if (!id || tiers[id].length >= 12) continue;
+    keepSheetName(tiers[id], seen, name);
+  }
+  return tiers;
+}
+
+async function readJson(url) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+async function expandSheet(ref) {
+  if (!ref || !ref.date || !ref.id) return null;
+  if (ref.kind === "selections") {
+    const data = await readJson("https://krilliongame.com/data/player-selections-" + ref.date + ".json");
+    const rows = data && data.date === ref.date ? data.prompts && data.prompts[ref.id] : null;
+    if (!Array.isArray(rows)) return null;
+    return bucketSelections(rows);
+  }
+  try {
+    const manifest = await readJson("https://krilliongame.com/data/v2/" + ref.date + "/manifest.json");
+    const prompt = (manifest && manifest.prompts || []).find((item) => item && item.id === ref.id);
+    const chunks = prompt && prompt.chunks;
+    if (Array.isArray(chunks) && chunks.length) {
+      const rows = [];
+      for (const chunk of chunks) {
+        if (!chunk || !/^p\d+-[a-f0-9]{12}\.json$/.test(chunk.file || "")) continue;
+        const data = await readJson("https://krilliongame.com/data/v2/" + ref.date + "/" + chunk.file);
+        const full = Array.isArray(data) && data[0] && data[0].id === ref.id ? data[0].answers : null;
+        if (Array.isArray(full)) rows.push(...full);
+      }
+      if (rows.length) return bucketScored(rows);
+    }
+  } catch {
+    /* Older dives keep the full list in the answer page. */
+  }
+  const response = await fetch("https://krilliongame.com/krillion-answers/" + ref.date + "/", { signal: AbortSignal.timeout(20000) });
+  if (!response.ok) return null;
+  const text = await response.text();
+  const match = text.match(/<script\b[^>]*\bid=["']krilling-practice-data["'][^>]*>([\s\S]*?)<\/script\s*>/i);
+  if (!match) return null;
+  const sheet = JSON.parse(match[1]);
+  const wanted = sheetKey(ref.text || "");
+  const prompt = (sheet && sheet.prompts || []).find((item) => item && (item.id === ref.id || (wanted && sheetKey(item.text) === wanted)));
+  if (!prompt || !Array.isArray(prompt.answers)) return null;
+  return bucketScored(prompt.answers);
+}
+
+async function loadSheets() {
+  if (sheetBank && Date.now() - sheetAt < 12 * 60 * 60 * 1000) return sheetBank;
+  const bank = new Map();
+  try {
+    const dives = await readJson(SHEET_INDEX);
+    for (const dive of dives || []) {
+      const date = dive && dive.date;
+      const kind = dive && dive.kind || "";
+      for (const prompt of (dive && dive.prompts) || []) {
+        const key = sheetKey(prompt && prompt.text);
+        if (!key || !prompt.id) continue;
+        const ref = sheetRef(date, prompt.id, kind);
+        ref.text = prompt.text || "";
+        for (const row of prompt.sample || []) {
+          if (!Array.isArray(row)) continue;
+          const id = kind === "selections" ? "krillion" : scoreTier(row[1], row[2]);
+          addSheetRow(ref, id, row[0]);
+        }
+        rememberSheet(bank, key, ref);
+      }
+    }
+  } catch {
+    /* The dataset can still name a category. */
+  }
+  try {
+    const dives = await readJson(SHEET_HISTORY);
+    for (const dive of dives || []) {
+      for (const prompt of (dive && dive.prompts) || []) {
+        const key = sheetKey(prompt && prompt.q);
+        if (!key) continue;
+        const ref = sheetRef("", "", "");
+        for (const tier of prompt.tiers || []) {
+          const id = SHEET_TIER[sheetKey(tier && tier.name)];
+          for (const pick of (tier && tier.picks) || []) addSheetRow(ref, id, pick);
+        }
+        rememberSheet(bank, key, ref);
+      }
+    }
+  } catch {
+    /* An index already in memory is enough to open a sheet. */
+  }
+  if (bank.size) {
+    sheetBank = bank;
+    sheetAt = Date.now();
+  }
+  return sheetBank || bank;
+}
+
+function findSheet(bank, key) {
+  if (bank.has(key)) return bank.get(key);
+  const bare = String(key || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+  if (bare && bank.has(bare)) return bank.get(bare);
+  return null;
+}
+
+async function askSheets(prompt) {
+  const bank = await loadSheets();
+  if (!bank.size) throw new Error("The sheets did not load.");
+  const query = sheetQuery(prompt);
+  const found = findSheet(bank, query.key);
+  if (!found) return null;
+  if (!found.full && !found.miss) {
+    try {
+      const full = await expandSheet(found);
+      if (full && MAHORA_TIERS.some((id) => full[id].length)) found.full = full;
+      else found.miss = true;
+    } catch {
+      found.miss = true;
+    }
+  }
+  const source = found.full || found.tiers;
+  const tiers = emptyTiers();
+  const seen = new Set();
+  for (const id of MAHORA_TIERS) {
+    for (const name of source[id] || []) {
+      if (query.allows && !query.allows(name)) continue;
+      keepSheetName(tiers[id], seen, name);
+    }
+  }
+  if (!MAHORA_TIERS.some((id) => tiers[id].length)) return null;
+  return { tiers, source: "Sheets" };
+}
+
+function answerKey(value) {
+  return sheetKey(value)
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function sheetIndex(tiers) {
+  const known = new Map();
+  for (const id of MAHORA_TIERS) {
+    for (const name of (tiers && tiers[id]) || []) {
+      const key = answerKey(name);
+      if (key) known.set(key, { id, name });
+      const tokens = sheetKey(name).split(/[^a-z0-9]+/).filter(Boolean);
+      if (tokens.length >= 2 && tokens[0].length >= 5 && !known.has(tokens[0])) known.set(tokens[0], { id, name });
+    }
+  }
+  return known;
+}
+
+async function crosscheckTiers(prompt, tiers) {
+  const query = sheetQuery(prompt);
+  const sheets = await askSheets(prompt);
+  const known = sheets ? sheetIndex(sheets.tiers) : new Map();
+  if (!known.size && !query.allows) return { tiers, checked: false };
+  const rich = known.size >= 4;
+  const next = emptyTiers();
+  const seen = new Set();
+  let kept = 0;
+  for (const id of MAHORA_TIERS) {
+    for (const name of (tiers && tiers[id]) || []) {
+      if (query.allows && !query.allows(name)) continue;
+      const hit = known.get(answerKey(name));
+      if (hit) {
+        keepSheetName(next[hit.id], seen, hit.name);
+        kept += 1;
+      } else if (!rich) {
+        uniquePush(next[id], seen, name);
+        kept += 1;
+      }
+    }
+  }
+  if (known.size && kept < 1) return { tiers: sheets.tiers, checked: true, replaced: true };
+  if (tierCount(next) < 1) return { tiers: emptyTiers(), checked: true };
+  return { tiers: next, checked: true, replaced: false };
+}
+
+async function withSheetCheck(prompt, pack) {
+  if (!pack || !pack.ok) return pack;
+  try {
+    const check = await crosscheckTiers(prompt, pack.tiers);
+    if (!check.checked) return pack;
+    if (tierCount(check.tiers) < 1) {
+      return { ...pack, ok: false, checked: true, tiers: emptyTiers(), error: "No answers matched the sheets." };
+    }
+    return {
+      ...pack,
+      checked: true,
+      partial: check.replaced ? false : pack.partial,
+      source: check.replaced ? "Sheets" : [pack.source, "Sheets"].filter(Boolean).join(" · "),
+      tiers: check.tiers,
+    };
+  } catch {
+    return pack;
+  }
+}
+
+async function doQuick(prompt, keys) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  const quick = await askQuick(prompt, topic, keys);
+  const ready = tiersReady(quick.tiers, ["plankton", "schooler"], 1);
+  if (!ready) {
+    return { ok: false, topic, limited: !!quick.limited, partial: true, tiers: emptyTiers(), error: quick.limited ? "Quick answers are used up." : "No quick answers." };
+  }
+  return withSheetCheck(prompt, { ok: true, topic, source: quick.source || "Quick", partial: true, extra: topic + " krillion", tiers: quick.tiers });
+}
+
+async function doLong(prompt, keys, avoid) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  const long = await askLong(prompt, topic, avoid, keys);
+  if (long.missed || tierCount(long.tiers || emptyTiers()) < 1) {
+    return { ok: false, topic, limited: !!long.limited, tiers: emptyTiers(), error: long.limited ? "Long answers are used up." : "No long answers." };
+  }
+  return withSheetCheck(prompt, { ok: true, topic, source: long.source || "Long", limited: !!long.limited, partial: false, extra: topic + " krillion", tiers: long.tiers });
+}
+
+async function doSheets(prompt) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  try {
+    const sheets = await askSheets(prompt);
+    if (!sheets) return { ok: false, topic, error: "No sheet matched this category.", tiers: emptyTiers() };
+    return { ok: true, topic, source: "Sheets", partial: false, extra: topic + " krillion", tiers: sheets.tiers };
+  } catch (error) {
+    return { ok: false, topic, error: error.message || "The sheets did not load.", tiers: emptyTiers() };
+  }
+}
+
+async function doPrivate(prompt, keys) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  const question = modelQuestion(prompt, topic);
+  const ready = (result) => result && result.sent && tierCount(result.tiers || emptyTiers()) > 0;
+  if (keys.gemini) {
+    const gemini = await askGeminiOnce(keys.gemini, question);
+    if (ready(gemini)) return { ok: true, topic, source: "Gemini", partial: false, extra: topic + " krillion", tiers: gemini.tiers };
+  }
+  const saved = await askSaved(keys, question, "all");
+  if (ready(saved)) return { ok: true, topic, source: saved.source || "Saved key", partial: false, extra: topic + " krillion", tiers: saved.tiers };
+  if (keys.engine) {
+    try {
+      const local = await askLocal(keys.engine, "ai", question);
+      if (local && local.sent && tierCount(local.tiers) > 0) {
+        return { ok: true, topic, source: local.source, partial: false, extra: topic + " krillion", tiers: local.tiers };
+      }
+    } catch (error) {
+      return { ok: false, topic, error: error.message || "The model did not answer.", tiers: emptyTiers() };
+    }
+  }
+  return { ok: false, topic, error: "No saved model answered.", tiers: emptyTiers() };
+}
+
+async function doFree(prompt) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  const result = await askOneFree("think", modelQuestion(prompt, topic), 8000);
+  if (!result.ok || tierCount(result.tiers) < 1) {
+    return { ok: false, topic, error: result.limited ? "Open models are cooling down." : "No open model answered.", tiers: emptyTiers() };
+  }
+  return { ok: true, topic, source: "Open model", partial: false, extra: topic + " krillion", tiers: result.tiers };
+}
+
+async function doModel(prompt, keys) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  try {
+    const local = await askLocal(keys.local, "ai", modelQuestion(prompt, topic));
+    if (!local || !local.sent || tierCount(local.tiers) < 1) {
+      return { ok: false, topic, error: (keys.local === "strata" ? "Strata" : "Ollama") + " did not answer.", tiers: emptyTiers() };
+    }
+    return withSheetCheck(prompt, { ok: true, topic, source: local.source, partial: false, extra: topic + " krillion", tiers: local.tiers });
+  } catch (error) {
+    return { ok: false, topic, error: error.message || "The model did not answer.", tiers: emptyTiers() };
+  }
 }
 
 async function doThink(prompt, keys, avoid) {
@@ -1181,6 +1718,8 @@ async function scrapePrompt(prompt, force, geminiKey, phase, avoid) {
     keys.gemini ? "g" + keys.gemini.slice(-4) : "",
     keys.groq ? "q" + keys.groq.slice(-4) : "",
     keys.mistral ? "m" + keys.mistral.slice(-4) : "",
+    keys.openai ? "o" + keys.openai.slice(-4) : "",
+    keys.local || "ollama",
   ].join("") || "nokey";
   const base = norm(prompt) + "|" + stamp;
   const key = base + "|" + (phase || "all");
@@ -1193,6 +1732,12 @@ async function scrapePrompt(prompt, force, geminiKey, phase, avoid) {
   if (!force && phase === "fast" && cache.has(base + "|fast")) return cache.get(base + "|fast");
   if (inflight.has(key)) return inflight.get(key);
   const job = (async () => {
+    if (phase === "quick") return doQuick(prompt, keys);
+    if (phase === "long") return doLong(prompt, keys, avoid);
+    if (phase === "sheets") return doSheets(prompt);
+    if (phase === "private") return doPrivate(prompt, keys);
+    if (phase === "free") return doFree(prompt);
+    if (phase === "ai") return doModel(prompt, keys);
     if (phase === "think") return doThink(prompt, keys, avoid);
     if (phase === "fast") {
       const pack = await doFast(prompt, keys);
@@ -1223,6 +1768,7 @@ if (typeof process !== "undefined" && process.argv && process.argv[1] && process
     gemini: process.env.GEMINI_API_KEY || "",
     groq: process.env.GROQ_API_KEY || "",
     mistral: process.env.MISTRAL_API_KEY || "",
+    openai: process.env.OPENAI_API_KEY || "",
   }).then((pack) => {
     console.log(JSON.stringify({ ok: pack.ok, topic: pack.topic, source: pack.source, extra: pack.extra, warning: pack.warning, error: pack.error }, null, 2));
     if (!pack.tiers) return;

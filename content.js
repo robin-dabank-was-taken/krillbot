@@ -25,16 +25,21 @@ const state = {
   geminiKey: "",
   groqKey: "",
   mistralKey: "",
+  openaiKey: "",
+  local: "waves",
+  after: "again",
+  advanced: false,
+  localUp: { ollama: false, strata: false },
   library: [],
-  libraryOpen: false,
-  libraryFocus: "",
 };
 
 let root;
 let shadow;
 let typingAbort = 0;
 let tickTimer = 0;
+let localTimer = 0;
 let saidObserver = null;
+let afterSeen = false;
 
 function extensionAlive() {
   try {
@@ -46,7 +51,9 @@ function extensionAlive() {
 
 function stopExtension() {
   if (tickTimer) clearInterval(tickTimer);
+  if (localTimer) clearInterval(localTimer);
   tickTimer = 0;
+  localTimer = 0;
   if (saidObserver) saidObserver.disconnect();
 }
 
@@ -186,6 +193,13 @@ function noteSaid() {
     if (node.classList.contains("caret") && own && key === own) return;
     if (node.classList.contains("caret") && !tierInPack(key)) return;
     if (state.wrong.has(key) || state.said.has(key)) return;
+    const heard = (node.style.getPropertyValue("--cc") || "").match(/--tier-([a-z]+)/i);
+    if (heard && heard[1].toLowerCase() === "tooclever") {
+      state.said.add(key);
+      dropSuggestions(key);
+      changed = true;
+      return;
+    }
     const tier = tierFromBubble(node) || tierInPack(key) || "schooler";
     state.said.add(key);
     dropSuggestions(key);
@@ -204,32 +218,48 @@ function playable(tierId) {
   return list.filter((answer) => !alreadySaid(answer) && fits(answer, state.prompt));
 }
 
-function pickFrom(tiers, wave) {
-  for (const tier of tiers) {
-    const pool = playable(tier);
-    if (!pool.length) continue;
-    return { answer: pool[Math.floor(Math.random() * pool.length)], tier, wave };
+const BASE_LADDER = ["plankton", "schooler", "rare", "deepcut", "krillion"];
+
+function scatterBase() {
+  const pools = BASE_LADDER.map((id) => playable(id).map((answer) => ({ answer, tier: id })));
+  const list = [];
+  let level = pools.findIndex((pool) => pool.length);
+  while (level >= 0 && level < pools.length) {
+    const current = pools[level];
+    const above = pools[level + 1] || [];
+    if (!current.length) {
+      level += 1;
+      continue;
+    }
+    const keep = 2 + Math.floor(Math.random() * 2);
+    for (let step = 0; step < keep && current.length; step += 1) list.push(current.shift());
+    if (above.length && current.length && Math.random() < 0.7) list.push(above.shift());
+    if (!current.length) level += 1;
   }
-  return null;
+  for (const pool of pools) while (pool.length) list.push(pool.shift());
+  return list;
 }
 
-function wavePicks() {
-  return {
-    first: pickFrom(["plankton", "schooler"], 1),
-    second: pickFrom(["rare", "deepcut", "krillion"], 2),
-  };
+function baseList() {
+  const stamp = state.prompt + "|" + BASE_LADDER.map((id) => ((state.pack && state.pack.tiers && state.pack.tiers[id]) || []).join("\u0001")).join("|");
+  if (state.baseSig !== stamp || !state.baseOrder) {
+    state.baseSig = stamp;
+    state.baseOrder = scatterBase();
+  }
+  return state.baseOrder.filter((item) => !alreadySaid(item.answer) && fits(item.answer, state.prompt));
+}
+
+function byLength(list) {
+  return list.slice().sort((a, b) => a.length - b.length || a.localeCompare(b));
 }
 
 function streamList() {
-  const krillions = playable("krillion");
-  const deep = playable("deepcut");
-  const list = [];
-  const count = Math.max(krillions.length, deep.length);
-  for (let index = 0; index < count; index++) {
-    if (krillions[index]) list.push({ answer: krillions[index], tier: "krillion" });
-    if (deep[index]) list.push({ answer: deep[index], tier: "deepcut" });
-  }
-  return list;
+  const deep = byLength(playable("deepcut"));
+  const krillions = byLength(playable("krillion"));
+  return [
+    ...deep.map((answer) => ({ answer, tier: "deepcut" })),
+    ...krillions.map((answer) => ({ answer, tier: "krillion" })),
+  ];
 }
 
 function sleep(ms) {
@@ -288,9 +318,30 @@ function pufferFacingMe() {
   return !!(best && best.mine && bestDot > 0.35);
 }
 
+function blowUpOnMe() {
+  if (document.querySelector(".ds-edge.danger")) return true;
+  return !!document.querySelector(".pf-puffer.furious") && !!document.querySelector(".pf-seat.me.hold");
+}
+
+function popHandsToMe() {
+  const seats = [...document.querySelectorAll(".pf-seat:not(.open)")].filter(
+    (seat) => !seat.classList.contains("waiting") && !seat.classList.contains("out")
+  );
+  const me = seats.findIndex((seat) => seat.classList.contains("me"));
+  if (me < 0 || seats.length < 2) return false;
+  // Occupied seats are drawn in turn order, rotated so this player is first.
+  // The previous player is the last seat, in a 1v1 and in a full room.
+  const previous = seats[(me + seats.length - 1) % seats.length];
+  return previous.classList.contains("hit") || previous.classList.contains("recover");
+}
+
 let turnCache = { at: 0, value: false };
 function myTurn() {
   const now = Date.now();
+  if (blowUpOnMe()) {
+    turnCache = { at: now, value: true };
+    return true;
+  }
   if (now - turnCache.at < 80) return turnCache.value;
   const value = !!document.querySelector(".pf-seat.me.hold") || pufferFacingMe();
   turnCache = { at: now, value };
@@ -329,13 +380,14 @@ function keyGap(human, character, index, answer, tempo) {
 }
 
 function answerList() {
-  if (state.mode === "shadows" || !state.pack?.ok) return [];
-  if (state.mode === "adapted") return streamList();
-  const list = [];
-  for (const tier of ["plankton", "schooler", "rare", "deepcut", "krillion"]) {
-    for (const answer of playable(tier)) list.push({ answer, tier });
+  if (!state.pack?.ok) return [];
+  if (state.mode === "shadows") {
+    const typed = answerInput()?.value.trim() || "";
+    if (typed && !alreadySaid(typed)) return [{ answer: typed, tier: state.tier }];
+    return playable(state.tier).map((answer) => ({ answer, tier: state.tier }));
   }
-  return list;
+  if (state.mode === "adapted") return streamList();
+  return baseList();
 }
 
 async function writeAnswer(answer, human, token) {
@@ -363,7 +415,14 @@ async function writeAnswer(answer, human, token) {
   input.focus();
   state.typing = "";
   const tempo = 0.82 + Math.random() * 0.36;
-  await sleep(human ? 180 + Math.random() * 460 : 28 + Math.random() * 55);
+  const rushed = () => !human || myTurn() || blowUpOnMe() || popHandsToMe();
+  const pauseUntil = Date.now() + (rushed() ? 28 + Math.random() * 55 : 180 + Math.random() * 460);
+  while (Date.now() < pauseUntil) {
+    if (myTurn() || blowUpOnMe() || popHandsToMe()) break;
+    const stopped = await halt();
+    if (stopped) return stopped;
+    await sleep(30);
+  }
   const letters = [...answer];
   let slipAt = -1;
   if (human && letters.length >= 5 && Math.random() < 0.32) {
@@ -376,7 +435,7 @@ async function writeAnswer(answer, human, token) {
     const stopped = await halt();
     if (stopped) return stopped;
     const character = letters[index];
-    if (index === slipAt) {
+    if (index === slipAt && !rushed()) {
       const wrong = mistype(character);
       if (wrong) {
         built += wrong;
@@ -396,9 +455,9 @@ async function writeAnswer(answer, human, token) {
     built += character;
     state.typing = built;
     paint(built, character, false);
-    await sleep(keyGap(human, character, index, answer, tempo));
+    await sleep(keyGap(!rushed(), character, index, answer, tempo));
   }
-  await sleep(human ? 70 + Math.random() * 140 : 16 + Math.random() * 24);
+  await sleep(rushed() ? 16 + Math.random() * 24 : 70 + Math.random() * 140);
   const stop = await halt();
   if (stop) return stop;
   state.typing = "";
@@ -406,7 +465,8 @@ async function writeAnswer(answer, human, token) {
 }
 
 async function sendReady(answer, token, human) {
-  if (!myTurn()) return "hold";
+  const due = () => myTurn() || popHandsToMe();
+  if (!due()) return "hold";
   const late = taken(answer, token);
   if (late) {
     if (answerInput()) await clearAnswer(token, human);
@@ -416,8 +476,9 @@ async function sendReady(answer, token, human) {
   if (!input || norm(input.value) !== norm(answer)) return "hold";
   let button = null;
   const started = Date.now();
-  while (Date.now() - started < 350) {
-    if (!myTurn()) return "hold";
+  const urgent = blowUpOnMe() || popHandsToMe();
+  while (Date.now() - started < (urgent ? 1700 : 350)) {
+    if (!due()) return "hold";
     const stolen = taken(answer, token);
     if (stolen) {
       if (answerInput()) await clearAnswer(token, human);
@@ -427,7 +488,7 @@ async function sendReady(answer, token, human) {
     if (button && !button.disabled) break;
     await sleep(16);
   }
-  if (!button || button.disabled || !myTurn()) return "hold";
+  if (!button || button.disabled || !due()) return "hold";
   if (norm(answerInput()?.value) !== norm(answer)) return "hold";
   button.click();
   return "sent";
@@ -447,13 +508,6 @@ async function clearAnswer(token, human) {
   }
 }
 
-function refreshBasePick() {
-  const signature = state.prompt + "|" + [...state.said].sort().join(",") + "|" + [...state.burned].sort().join(",");
-  if (state.baseSig === signature && state.basePick) return state.basePick;
-  state.baseSig = signature;
-  state.basePick = wavePicks();
-  return state.basePick;
-}
 
 function answerFailed(answer) {
   const key = norm(answer);
@@ -462,7 +516,8 @@ function answerFailed(answer) {
 }
 
 async function keepAnswers() {
-  if (state.busy || state.mode === "shadows") return;
+  if (state.busy) return;
+  if (state.mode === "shadows" && !blowUpOnMe() && !popHandsToMe()) return;
   if (!state.pack?.ok) {
     state.status = state.pack?.error || "Still scraping.";
     render();
@@ -470,11 +525,13 @@ async function keepAnswers() {
   }
   state.busy = true;
   const token = ++typingAbort;
-  const human = state.mode !== "adapted";
+  const human = () => state.mode !== "adapted" && !blowUpOnMe() && !popHandsToMe();
   let away = 0;
   let sentAnswer = "";
   let sentAt = 0;
-  while (token === typingAbort && state.mode !== "shadows" && !(state.mode === "adapted" && holdAuto)) {
+  let popSeen = false;
+  while (token === typingAbort && !(state.mode === "adapted" && holdAuto)) {
+    if (state.mode === "shadows" && !blowUpOnMe() && !popHandsToMe()) break;
     const input = answerInput();
     if (!input) {
       away += 1;
@@ -488,38 +545,56 @@ async function keepAnswers() {
     if (bar && state.said.has(norm(bar)) && norm(bar) !== norm(sentAnswer)) {
       state.status = "Someone said " + bar + ".";
       render();
-      await clearAnswer(token, human);
+      await clearAnswer(token, human());
       continue;
     }
     const list = answerList();
     if (!list.length) {
       state.status = state.mode === "adapted" ? "No deep cuts or krillions left." : "Every scraped answer in this category is already out.";
-      if (bar) await clearAnswer(token, human);
+      if (bar) await clearAnswer(token, human());
       break;
     }
     const pick = list[0];
     if (norm(bar) !== norm(pick.answer)) {
       state.status = "Typing " + pick.answer;
       render();
-      if (bar) await clearAnswer(token, human);
+      if (bar) await clearAnswer(token, human());
       if (token !== typingAbort || !answerInput()) continue;
-      const wrote = await writeAnswer(pick.answer, human, token);
+      const wrote = await writeAnswer(pick.answer, human(), token);
       if (wrote === "said" || wrote === "stopped") continue;
       if (wrote !== "ready") break;
     }
-    const failed = sentAnswer && (answerFailed(sentAnswer) || (myTurn() && Date.now() - sentAt > 700));
-    if (sentAnswer && !myTurn()) sentAnswer = "";
+    const urgent = blowUpOnMe();
+    const handed = popHandsToMe();
+    if (handed && !popSeen) {
+      popSeen = true;
+      sentAnswer = "";
+    }
+    if (!handed) popSeen = false;
+    const failed = sentAnswer && (answerFailed(sentAnswer) || (myTurn() && Date.now() - sentAt > (urgent ? 200 : 700)));
+    if (sentAnswer && !myTurn() && !handed) sentAnswer = "";
     else if (failed) sentAnswer = "";
-    if (sentAnswer || !myTurn()) {
-      const nextStatus = sentAnswer ? "Sent " + sentAnswer + "." : "Holding " + pick.answer + ".";
+    if (sentAnswer || (!myTurn() && !handed)) {
+      const nextStatus = sentAnswer
+        ? "Sent " + sentAnswer + "."
+        : handed
+          ? "They popped. Sending " + pick.answer + "."
+          : urgent && myTurn()
+            ? "Puffer is blown up."
+            : "Holding " + pick.answer + ".";
       if (state.status !== nextStatus) {
         state.status = nextStatus;
         render();
       }
-      await sleep(80);
+      await sleep(urgent || handed ? 30 : 80);
       continue;
     }
-    const sent = await sendReady(pick.answer, token, human);
+    const sending = handed ? "They popped. Sending " + pick.answer + "." : urgent ? "Puffer is blown up. Sending " + pick.answer + "." : "";
+    if (sending && state.status !== sending) {
+      state.status = sending;
+      render();
+    }
+    const sent = await sendReady(pick.answer, token, human());
     if (sent === "said" || sent === "stopped") continue;
     if (sent !== "sent") {
       await sleep(80);
@@ -547,7 +622,10 @@ function save() {
       geminiKey: state.geminiKey,
       groqKey: state.groqKey,
       mistralKey: state.mistralKey,
-      libraryOpen: state.libraryOpen,
+      openaiKey: state.openaiKey,
+      local: state.local,
+      after: state.after,
+      advanced: state.advanced,
     },
   }).catch(() => stopExtension());
 }
@@ -582,7 +660,8 @@ function tierFromBubble(node) {
   const raw = node.style.getPropertyValue("--cc") || "";
   const match = raw.match(/--tier-([a-z]+)/i);
   if (!match) return "";
-  const id = match[1].toLowerCase() === "tooclever" ? "plankton" : match[1].toLowerCase();
+  const id = match[1].toLowerCase();
+  if (id === "tooclever") return "";
   return TIERS.some((tier) => tier.id === id) ? id : "";
 }
 
@@ -634,43 +713,56 @@ function css() {
     :host { all: initial; }
     .strip, .tab { font: 12px/1.35 ui-sans-serif, system-ui, sans-serif; color: #e7e1d6; }
     .strip {
-      width: 244px; height: 100vh; box-sizing: border-box;
+      width: min(244px, 100vw); height: 100dvh; max-height: 100dvh; box-sizing: border-box;
       background: #10141c; border-left: 1px solid #3a3122;
-      display: flex; flex-direction: column; box-shadow: -8px 0 24px rgba(0,0,0,.35);
+      display: flex; flex-direction: column; overflow: hidden;
+      box-shadow: -8px 0 24px rgba(0,0,0,.35);
+      padding-bottom: env(safe-area-inset-bottom);
     }
-    header { display: flex; gap: 8px; align-items: center; padding: 10px; border-bottom: 1px solid #2a261c; }
-    header img { width: 28px; height: 28px; }
-    header strong { display: block; letter-spacing: .14em; font-size: 11px; }
+    header { display: flex; gap: 6px; align-items: center; padding: 6px 8px; border-bottom: 1px solid #2a261c; flex: none; }
+    header img { width: 22px; height: 22px; }
+    header strong { display: block; letter-spacing: .12em; font-size: 11px; }
     header span { color: #9a917f; font-size: 10px; }
-    header button, .tab { background: transparent; color: #e7e1d6; border: 0; cursor: pointer; }
-    .modes, .tiers, .list { display: flex; flex-direction: column; gap: 4px; padding: 8px; }
-    .modes { border-bottom: 1px solid #2a261c; }
+    header button, .tab { background: transparent; color: #e7e1d6; border: 0; cursor: pointer; font: inherit; }
+    .modes, .tiers, .list { display: flex; flex-direction: column; gap: 3px; padding: 6px; }
+    .modes { border-bottom: 1px solid #2a261c; flex: none; }
+    .bar { flex-direction: row; }
+    .bar button.choice { flex: 1; text-align: center; font-size: 11px; white-space: nowrap; padding: 4px 2px; }
     button.choice, button.tier, button.answer, button.go, button.more {
       text-align: left; border: 1px solid #2c3344; background: #161b26; color: #e7e1d6;
-      border-radius: 4px; padding: 6px 8px; cursor: pointer; font: inherit;
+      border-radius: 4px; padding: 4px 6px; cursor: pointer; font: inherit;
     }
     button.choice.on { border-color: #ffd166; }
+    button.choice.off, button.choice:disabled {
+      opacity: 0.4; color: #6e675c; border-color: #2a303c; cursor: not-allowed;
+    }
+    .locals { flex-direction: row; border-bottom: 0; padding-top: 0; }
+    .locals button.choice { flex: 1; text-align: center; }
+    .locals button.choice.on {
+      background: #2a2418; color: #ffd166; border-color: #ffd166;
+    }
     button.tier { border-left: 3px solid var(--c); }
     button.tier.on { background: color-mix(in srgb, var(--c) 22%, #161b26); }
     button.answer { display: flex; justify-content: space-between; gap: 8px; }
     button.answer b { font-weight: 600; }
     button.answer em { font-style: normal; color: #9a917f; font-size: 10px; }
     button.go { background: #2a2418; border-color: #ffd166; color: #ffd166; text-align: center; }
-    .meta, .status, .purpose { margin: 0; padding: 0 10px 8px; color: #9a917f; }
-    .prompt { margin: 8px 10px 0; color: #fff; }
+    .meta, .status, .purpose { margin: 0; padding: 0 8px 4px; color: #9a917f; }
+    .prompt { margin: 6px 8px 0; color: #fff; flex: none; }
     .row { display: flex; justify-content: space-between; align-items: center; padding: 0 8px 8px; color: #9a917f; }
     .row input { accent-color: #ffd166; }
-    .key { display: flex; flex-direction: column; gap: 4px; padding: 0 8px 10px; color: #9a917f; font-size: 10px; }
+    .key { display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px; color: #9a917f; font-size: 10px; }
     .key input {
       width: 100%; box-sizing: border-box; background: #161b26; color: #e7e1d6;
-      border: 1px solid #2c3344; border-radius: 4px; padding: 6px 8px; font: inherit;
+      border: 1px solid #2c3344; border-radius: 4px; padding: 4px 6px; font: inherit;
     }
-    .library { border-top: 1px solid #2a261c; padding: 8px; display: flex; flex-direction: column; gap: 4px; max-height: 42vh; overflow: auto; }
-    .library .cat { margin: 6px 0 2px; color: #9a917f; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
-    .scroll { overflow: auto; flex: 1; }
+    .scroll { overflow: auto; flex: 1 1 auto; min-height: 96px; }
+    .advanced { flex: none; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid #2a261c; }
+    .advanced > button.choice { margin: 6px 8px; text-align: center; }
+    .advanced-body { overflow: auto; max-height: min(40dvh, 280px); }
     .tab {
-      width: 36px; height: 100vh; background: #10141c; border-left: 1px solid #3a3122;
-      display: flex; align-items: flex-start; justify-content: center; padding-top: 10px;
+      width: 36px; height: 100dvh; background: #10141c; border-left: 1px solid #3a3122;
+      display: flex; align-items: flex-start; justify-content: center; padding-top: 8px;
     }
     .tab img { width: 22px; height: 22px; }
     .dot { width: 6px; height: 6px; border-radius: 50%; background: #ffd166; display: inline-block; margin-left: 4px; }
@@ -681,7 +773,7 @@ function ensure() {
   if (root?.isConnected) return;
   root = document.createElement("div");
   root.id = "mahorabot-root";
-  root.style.cssText = "position:fixed;top:0;right:0;height:100vh;z-index:2147483646;";
+  root.style.cssText = "position:fixed;top:0;right:0;height:100dvh;z-index:2147483646;";
   shadow = root.attachShadow({ mode: "open" });
   const style = document.createElement("style");
   style.textContent = css();
@@ -747,6 +839,9 @@ function render() {
   }
   titles.style.flex = "1";
   titles.append(name, sub);
+  const refresh = button("", "↻");
+  refresh.title = "Scrape this category again (Alt+Shift+R)";
+  refresh.addEventListener("click", () => refreshScrape());
   const collapse = button("", "›");
   collapse.title = "Collapse";
   collapse.addEventListener("click", () => {
@@ -754,17 +849,18 @@ function render() {
     save();
     render();
   });
-  header.append(image, titles, collapse);
+  header.append(image, titles, refresh, collapse);
   strip.appendChild(header);
 
   const modes = document.createElement("div");
-  modes.className = "modes";
-  for (const [id, label] of [
-    ["base", "Base Form"],
-    ["adapted", "Adapted Mode"],
-    ["shadows", "Ten Shadows"],
+  modes.className = "modes bar";
+  for (const [id, label, title] of [
+    ["base", "Base", "Base Form. Mostly this tier, with a few from the next. Sends while the puffer faces you."],
+    ["adapted", "Adapted", "Adapted Mode. Short deep cuts, then longer ones, then krillions."],
+    ["shadows", "Shadows", "Ten Shadows. Pick a tier, then an answer. You send."],
   ]) {
     const node = button("choice" + (state.mode === id ? " on" : ""), label);
+    node.title = title;
     node.addEventListener("click", () => {
       state.mode = id;
       save();
@@ -774,26 +870,32 @@ function render() {
   }
   strip.appendChild(modes);
 
+  const afters = document.createElement("div");
+  afters.className = "modes bar";
+  afters.setAttribute("aria-label", "Next game");
+  for (const [id, label, title] of [
+    ["again", "Next round", "Play again when the round ends. In a 1v1 that button is Rematch."],
+    ["table", "New table", "New table when the round ends. In a 1v1 that button is New opponent."],
+    ["exit", "Exit", "Leave the table when the round ends."],
+  ]) {
+    const node = button("choice" + (state.after === id ? " on" : ""), label);
+    node.title = title;
+    node.setAttribute("aria-pressed", state.after === id ? "true" : "false");
+    node.addEventListener("click", () => {
+      if (state.after === id) return;
+      state.after = id;
+      afterSeen = false;
+      save();
+      render();
+    });
+    afters.appendChild(node);
+  }
+  strip.appendChild(afters);
+
   const prompt = document.createElement("p");
   prompt.className = "prompt";
   prompt.textContent = state.prompt || "No category yet.";
   strip.appendChild(prompt);
-
-  const purpose = document.createElement("p");
-  purpose.className = "purpose";
-  purpose.textContent =
-    state.mode === "base"
-      ? "Types the next answer ahead. Sends only while the puffer faces you."
-      : state.mode === "adapted"
-        ? "Keeps the next deep cut or krillion ready. Sends only while the puffer faces you."
-        : "Five choices for the last tier you clicked. Nothing is sent until you pick.";
-  strip.appendChild(purpose);
-
-  const refresh = button("go", "Refresh");
-  refresh.title = "Scrape this category again (Alt+Shift+R)";
-  refresh.style.margin = "0 8px 8px";
-  refresh.addEventListener("click", () => refreshScrape());
-  strip.appendChild(refresh);
 
   const scroll = document.createElement("div");
   scroll.className = "scroll";
@@ -801,7 +903,7 @@ function render() {
     const wait = document.createElement("p");
     wait.className = "meta";
     wait.textContent = state.prompt
-      ? state.geminiKey || state.groqKey || state.mistralKey
+        ? state.geminiKey || state.groqKey || state.mistralKey || state.openaiKey
         ? "Asking a saved model and searching…"
         : "Asking a web AI and searching…"
       : "Open a round and the strip will read the category.";
@@ -889,22 +991,23 @@ function render() {
   } else {
     const list = document.createElement("div");
     list.className = "list";
-    const waves = state.pack ? refreshBasePick() : { first: null, second: null };
-    for (const [label, pick] of [
-      ["Wave 1", waves.first],
-      ["Wave 2", waves.second],
-    ]) {
-      const preview = document.createElement("p");
-      preview.className = "prompt";
-      preview.textContent = pick ? label + " · " + pick.answer : label + " · none left";
-      list.appendChild(preview);
-      if (!pick) continue;
-      const tag = document.createElement("p");
-      tag.className = "meta";
-      tag.textContent = tierMeta(pick.tier).label;
-      tag.style.color = tierMeta(pick.tier).color;
-      list.appendChild(tag);
+    const upcoming = state.pack ? baseList().slice(0, 6) : [];
+    if (!upcoming.length) {
+      const empty = document.createElement("p");
+      empty.className = "meta";
+      empty.textContent = "No answers left in this category.";
+      list.appendChild(empty);
     }
+    upcoming.forEach((item, index) => {
+      const node = button("answer", "");
+      const label = document.createElement("b");
+      label.textContent = (index === 0 ? "Next · " : "") + item.answer;
+      const tag = document.createElement("em");
+      tag.textContent = tierMeta(item.tier).label;
+      tag.style.color = tierMeta(item.tier).color;
+      node.append(label, tag);
+      list.appendChild(node);
+    });
     const go = button("go", "Type it");
     go.addEventListener("click", () => keepAnswers());
     list.appendChild(go);
@@ -917,23 +1020,13 @@ function render() {
   status.className = "status";
   status.textContent = state.status;
   strip.appendChild(status);
-
   if (state.pack?.ok) {
     const src = document.createElement("p");
     src.className = "meta";
     src.textContent = state.pack.source;
     strip.appendChild(src);
   }
-  strip.appendChild(keyField("Gemini key", "Gemini key saved on this browser", "Paste from aistudio.google.com/apikey", state.geminiKey, (value) => {
-    state.geminiKey = value;
-  }));
-  strip.appendChild(keyField("Groq key", "Groq key saved on this browser", "Paste from console.groq.com", state.groqKey, (value) => {
-    state.groqKey = value;
-  }));
-  strip.appendChild(keyField("Mistral key", "Mistral key saved on this browser", "Paste from console.mistral.ai", state.mistralKey, (value) => {
-    state.mistralKey = value;
-  }));
-  strip.appendChild(libraryBlock());
+  strip.appendChild(advancedBlock());
   shadow.appendChild(strip);
 }
 
@@ -957,62 +1050,57 @@ function keyField(label, savedLabel, placeholder, value, assign) {
   return row;
 }
 
-function libraryBlock() {
-  const library = document.createElement("div");
-  library.className = "library";
-  const toggle = button("choice" + (state.libraryOpen ? " on" : ""), "Library · " + state.library.length);
+function advancedBlock() {
+  const wrap = document.createElement("div");
+  wrap.className = "advanced";
+  const toggle = button("choice" + (state.advanced ? " on" : ""), "Advanced Settings");
+  toggle.setAttribute("aria-expanded", state.advanced ? "true" : "false");
   toggle.addEventListener("click", () => {
-    state.libraryOpen = !state.libraryOpen;
+    state.advanced = !state.advanced;
     save();
     render();
   });
-  library.appendChild(toggle);
-  if (!state.libraryOpen) return library;
-  if (!state.library.length) {
-    const empty = document.createElement("p");
-    empty.className = "meta";
-    empty.textContent = "Words anyone says land here. Wrong ones are dropped.";
-    library.appendChild(empty);
-    return library;
-  }
-  for (const entry of state.library) {
-    const open = state.libraryFocus === norm(entry.prompt);
-    const row = button("answer", "");
-    const label = document.createElement("b");
-    label.textContent = entry.prompt;
-    row.appendChild(label);
-    row.addEventListener("click", () => {
-      const key = norm(entry.prompt);
-      state.libraryFocus = open ? "" : key;
-      if (key === norm(state.prompt)) {
-        state.pack = packFrom(entry);
-        state.page = 0;
-        state.baseSig = "";
-        state.status = "From the library.";
-      }
+  wrap.appendChild(toggle);
+  if (!state.advanced) return wrap;
+  const body = document.createElement("div");
+  body.className = "advanced-body";
+  const locals = document.createElement("div");
+  locals.className = "modes locals";
+  for (const [id, label, linked] of [["waves", "Waves", false], ["ollama", "Ollama", true], ["strata", "Strata", true]]) {
+    const up = !linked || !!state.localUp[id];
+    const selected = up && state.local === id;
+    const node = button("choice" + (selected ? " on" : "") + (up ? "" : " off"), label);
+    node.disabled = !up;
+    node.setAttribute("aria-pressed", selected ? "true" : "false");
+    node.title = !up
+      ? label + " is not connected"
+      : id === "waves"
+        ? "Sheets, then the library, then a saved model, then an open model"
+        : "Ask " + label + " only";
+    node.addEventListener("click", () => {
+      if (!up || state.local === id) return;
+      state.local = id;
+      save();
       render();
+      if (state.prompt) scrape(state.prompt, true);
     });
-    library.appendChild(row);
-    if (!open) continue;
-    for (const tier of TIERS) {
-      const names = (entry.tiers && entry.tiers[tier.id]) || [];
-      if (!names.length) continue;
-      const cat = document.createElement("div");
-      cat.className = "cat";
-      cat.textContent = tier.label;
-      cat.style.color = tier.color;
-      library.appendChild(cat);
-      for (const answer of names.filter((name) => !state.wrong.has(norm(name)))) {
-        const node = button("answer", "");
-        const name = document.createElement("b");
-        name.textContent = answer;
-        node.appendChild(name);
-        node.addEventListener("click", () => dropIn(answer));
-        library.appendChild(node);
-      }
-    }
+    locals.appendChild(node);
   }
-  return library;
+  body.appendChild(locals);
+  body.appendChild(keyField("Gemini key", "Gemini key saved on this browser", "Paste from aistudio.google.com/apikey", state.geminiKey, (value) => {
+    state.geminiKey = value;
+  }));
+  body.appendChild(keyField("Groq key", "Groq key saved on this browser", "Paste from console.groq.com", state.groqKey, (value) => {
+    state.groqKey = value;
+  }));
+  body.appendChild(keyField("Mistral key", "Mistral key saved on this browser", "Paste from console.mistral.ai", state.mistralKey, (value) => {
+    state.mistralKey = value;
+  }));
+  body.appendChild(keyField("OpenAI key", "OpenAI key saved on this browser", "Paste from platform.openai.com/api-keys", state.openaiKey, (value) => {
+    state.openaiKey = value;
+  }));
+  wrap.appendChild(body);
+  return wrap;
 }
 
 async function dropIn(answer) {
@@ -1098,54 +1186,96 @@ async function scrape(prompt, force) {
   state.burned = new Set();
   state.baseSig = "";
   const token = ++scrapeToken;
-  const stored = !force && libraryReady(prompt);
+  if (state.local === "ollama" || state.local === "strata") {
+    await scrapeModel(prompt, token, force);
+    return;
+  }
+  await scrapeWaves(prompt, token, force);
+}
+
+function packCount(pack) {
+  return TIERS.reduce((sum, tier) => sum + ((pack && pack.tiers && pack.tiers[tier.id]) || []).length, 0);
+}
+
+function freshPrompt(token, prompt) {
+  return token === scrapeToken && state.prompt === prompt;
+}
+
+async function scrapeModel(prompt, token, force) {
+  const name = state.local === "strata" ? "Strata" : "Ollama";
+  state.pack = null;
+  state.status = "Asking " + name + "…";
+  render();
+  const pack = await askExtension({ type: "scrape", phase: "ai", prompt, force: !!force });
+  if (!freshPrompt(token, prompt)) return;
+  state.loading = "";
+  state.pack = pack && pack.ok ? pack : pack || { ok: false, error: "No reply from the scraper. Reload the extension." };
+  state.status = state.pack.ok ? (state.pack.checked ? "Checked against the sheets." : "Asked " + name + ".") : state.pack.error || "The model did not answer.";
+  render();
+}
+
+function privateEngine() {
+  if (state.localUp.ollama) return "ollama";
+  if (state.localUp.strata) return "strata";
+  return "";
+}
+
+async function scrapeWaves(prompt, token, force) {
+  state.pack = null;
+  state.status = "Checking the sheets…";
+  render();
+  const sheets = await askExtension({ type: "scrape", phase: "sheets", prompt, force: !!force });
+  if (!freshPrompt(token, prompt)) return;
+  if (!sheets) {
+    state.loading = "";
+    state.pack = { ok: false, error: "No reply from the scraper. Reload the extension." };
+    state.status = state.pack.error;
+    render();
+    return;
+  }
+  if (sheets.ok && packCount(sheets) > 0) {
+    state.loading = "";
+    state.pack = sheets;
+    state.status = "From the published sheets.";
+    render();
+    return;
+  }
+  const stored = libraryReady(prompt);
   if (stored) {
     state.loading = "";
     state.pack = packFrom(stored);
-    state.libraryFocus = norm(prompt);
-    state.status = highCount(state.pack) >= 6 ? "From the library." : "From the library. Thinking about the next ones…";
+    state.status = "From the library.";
     render();
-    if (highCount(state.pack) >= 6) return;
-  } else {
-    state.pack = null;
-    state.status = "Grabbing fast answers…";
+    return;
+  }
+  const engine = privateEngine();
+  const hasKey = !!(state.geminiKey || state.groqKey || state.mistralKey || state.openaiKey);
+  if (hasKey || engine) {
+    state.status = hasKey ? "Asking a saved model…" : "Asking " + (engine === "strata" ? "Strata" : "Ollama") + "…";
     render();
-    const fast = await askExtension({ type: "scrape", phase: "fast", prompt, force: !!force });
-    if (token !== scrapeToken || state.prompt !== prompt) return;
-    if (!fast) {
+    const saved = await askExtension({ type: "scrape", phase: "private", prompt, force: !!force, engine });
+    if (!freshPrompt(token, prompt)) return;
+    if (saved?.ok && packCount(saved) > 0) {
       state.loading = "";
-      state.pack = { ok: false, error: "No reply from the scraper. Reload the extension." };
-      state.status = state.pack.error;
+      state.pack = saved;
+      state.baseSig = "";
+      state.status = "From " + (saved.source || "a saved model") + ".";
       render();
       return;
-    }
-    if (fast.ok && !fast.partial) {
-      state.loading = "";
-      state.pack = fast;
-      state.status = "Got answers from " + (fast.source || "the library") + ".";
-      render();
-      return;
-    }
-    if (fast.ok) {
-      state.pack = fast;
-      state.loading = "";
-      state.status = "Fast answers ready. Thinking about the next ones…";
-      render();
     }
   }
-  const avoid = state.pack?.ok ? TIERS.flatMap((tier) => state.pack.tiers[tier.id] || []) : [];
-  const thought = await askExtension({ type: "scrape", phase: "think", prompt, force: !!force, avoid });
-  if (token !== scrapeToken || state.prompt !== prompt) return;
+  state.status = "Asking an open model…";
+  render();
+  const free = await askExtension({ type: "scrape", phase: "free", prompt, force: !!force });
+  if (!freshPrompt(token, prompt)) return;
   state.loading = "";
-  if (thought?.ok) {
-    state.pack = state.pack?.ok ? mergeShown(state.pack, thought) : thought;
+  if (free?.ok && packCount(free) > 0) {
+    state.pack = free;
     state.baseSig = "";
-    state.status = "Added the deeper answers.";
-  } else if (!state.pack?.ok) {
-    state.pack = thought || { ok: false, error: "Scrape failed." };
-    state.status = state.pack.error || "Scrape failed.";
+    state.status = "From an open model.";
   } else {
-    state.status = thought?.error || "Fast answers only. The deeper pass missed.";
+    state.pack = free || { ok: false, error: "No answers found." };
+    state.status = state.pack.error || "No answers found.";
   }
   render();
 }
@@ -1153,10 +1283,58 @@ async function scrape(prompt, force) {
 let wasEnabled = false;
 let holdAuto = false;
 function tryAuto() {
-  if (state.mode === "shadows" || state.busy) return;
+  if (state.busy) return;
   if (state.mode === "adapted" && holdAuto) return;
-  if (!state.pack?.ok || !answerInput() || !answerList().length) return;
+  if (!state.pack?.ok || !answerInput()) return;
+  if (state.mode === "shadows" && !blowUpOnMe() && !popHandsToMe()) return;
+  if (!answerList().length) return;
   keepAnswers();
+}
+
+function followAfter() {
+  const end = document.querySelector(".pf-round-end");
+  if (!end) {
+    afterSeen = false;
+    return;
+  }
+  if (afterSeen) return;
+  const box = end.querySelector(".pf-end-buttons");
+  if (!box) return;
+  const auto = end.querySelector(".pf-auto-join input");
+  if (state.after !== "again" && auto?.checked) auto.click();
+  if (state.after === "exit") {
+    const leave = document.querySelector("button.pf-leave");
+    if (!leave) return;
+    leave.click();
+    document.querySelector("dialog.pf-confirm button.pf-confirm-leave")?.click();
+    afterSeen = true;
+    typingAbort += 1;
+    state.stream = false;
+    state.status = "Left the table.";
+    render();
+    return;
+  }
+  if (state.after === "table") {
+    const find = box.querySelector("button.pf-find-game");
+    if (!find || find.disabled) {
+      if (state.status !== "This table has no new-table button.") {
+        state.status = "This table has no new-table button.";
+        render();
+      }
+      return;
+    }
+    find.click();
+    afterSeen = true;
+    state.status = /opponent/i.test(find.textContent) ? "Finding a new opponent." : "Finding a new table.";
+    render();
+    return;
+  }
+  const again = [...box.querySelectorAll("button.ds-next-btn")].find((node) => !node.classList.contains("pf-find-game"));
+  if (!again || again.disabled) return;
+  again.click();
+  afterSeen = true;
+  state.status = /rematch/i.test(again.textContent) ? "Rematch." : "Joining the next round.";
+  render();
 }
 
 function tick() {
@@ -1177,6 +1355,7 @@ function tick() {
     const typingKey = shadow?.activeElement && shadow.activeElement.tagName === "INPUT";
     if (!typingKey) render();
   }
+  followAfter();
   const prompt = currentPrompt();
   if (prompt && prompt !== state.prompt) scrape(prompt);
   else if (!root) render();
@@ -1211,10 +1390,32 @@ chrome.storage.local.get(["mahora", "mahoraLibrary"]).then((stored) => {
   if (typeof saved.geminiKey === "string") state.geminiKey = saved.geminiKey;
   if (typeof saved.groqKey === "string") state.groqKey = saved.groqKey;
   if (typeof saved.mistralKey === "string") state.mistralKey = saved.mistralKey;
-  if (typeof saved.libraryOpen === "boolean") state.libraryOpen = saved.libraryOpen;
+  if (typeof saved.openaiKey === "string") state.openaiKey = saved.openaiKey;
+  if (saved.local === "strata" || saved.local === "ollama" || saved.local === "waves") state.local = saved.local;
+  if (saved.after === "again" || saved.after === "table" || saved.after === "exit") state.after = saved.after;
+  if (typeof saved.advanced === "boolean") state.advanced = saved.advanced;
   if (Array.isArray(stored.mahoraLibrary)) state.library = stored.mahoraLibrary;
   render();
+  refreshLocals();
 }).catch(() => stopExtension());
+
+localTimer = setInterval(refreshLocals, 3000);
+async function refreshLocals() {
+  if (!extensionAlive()) return;
+  const status = await askExtension({ type: "locals" });
+  if (!status || status.ok === false) return;
+  const next = { ollama: !!status.ollama, strata: !!status.strata };
+  let picked = state.local === "ollama" || state.local === "strata" || state.local === "waves" ? state.local : "waves";
+  if ((picked === "ollama" || picked === "strata") && !next[picked]) picked = "waves";
+  const same = next.ollama === state.localUp.ollama && next.strata === state.localUp.strata && picked === state.local;
+  if (same) return;
+  state.localUp = next;
+  if (picked !== state.local) {
+    state.local = picked;
+    save();
+  }
+  render();
+}
 
 tickTimer = setInterval(tick, 400);
 let saidFrame = 0;
