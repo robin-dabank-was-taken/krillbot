@@ -51,8 +51,15 @@ On Windows, install from the [Strata releases](https://github.com/Niko1221/Strat
 ## Modes
 
 - **Base Form** mixes the tier it is on with a few answers from the next tier up. Too Clever is not one of those tiers. It sends only while the puffer faces you, then types the next one.
-- **Adapted Mode** sends deep cuts from the shortest to the longest, then krillions the same way, a bit faster.
+- **Adapted Mode** shuffles the deep cuts, then sends krillions from shortest to longest, a bit faster.
+- **Ascendant** plays like another player. Each next answer is drawn at 30% plankton, 30% schooler, 20% rare, 15% deep cut, and 5% krillion. It sends while the puffer faces you.
 - **Ten Shadows** shows up to five answers for the tier you clicked last. Clicking one fills the box. You press send.
+
+Base Form, Adapted Mode, and Ascendant each roll their list once for the category. A word leaves that list only after it has been said. The list is not shuffled again when someone types or submits.
+
+If the list is empty and the category is only a letter pattern, such as a word that starts with, ends with, or contains a phrase, the bot guesses words that fit and tags them **Guess**. A topic that happens to mention a letter, such as countries starting with B, does not get guesses.
+
+When the category changes, the answer box is cleared immediately. Typing is a little quicker than a careful human. When the puffer turns red, the rest of the current name is filled in and sent at once, so a long name does not time out.
 
 **Next game** is one choice. When the round ends, the bot clicks that button. Next round clicks Play again, which a 1v1 labels Rematch. New table clicks New table, which a 1v1 labels New opponent. Exit leaves the table.
 

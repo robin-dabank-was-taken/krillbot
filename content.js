@@ -73,7 +73,8 @@ function ruleWords(fragment) {
     .replace(/[–—]/g, "-")
     .split(/\s*(?:,|\bor\b|\band\b)\s*/g)
     .map((word) => word.replace(/^[^a-z]+|[^a-z]+$/g, ""))
-    .filter((word) => word && word !== "letter" && word !== "word");
+    .map((word) => word.replace(/^(?:the\s+)?(?:letter|word|phrase)\s+/, ""))
+    .filter((word) => word && word !== "letter" && word !== "word" && word !== "phrase");
 }
 
 function rulePiece(word) {
@@ -104,10 +105,12 @@ function pieceFits(name, piece, where) {
   const letter = where === "start" ? key[0] : key[key.length - 1];
   if (piece.kind === "vowel") return "aeiou".includes(letter);
   if (piece.kind === "consonant") return letter && !"aeiou".includes(letter);
-  if (piece.kind === "letter") return where === "hold" ? key.includes(piece.value) : letter === piece.value;
-  if (where === "hold") return key.includes(piece.value) && key.length > piece.value.length;
-  if (where === "start") return key.startsWith(piece.value);
-  return key.endsWith(piece.value) && key.length > piece.value.length;
+  const pieceKey = String(piece.value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!pieceKey) return false;
+  if (piece.kind === "letter") return where === "hold" ? key.includes(pieceKey) : letter === pieceKey;
+  if (where === "hold") return key.includes(pieceKey) && key.length > pieceKey.length;
+  if (where === "start") return key.startsWith(pieceKey);
+  return key.endsWith(pieceKey) && key.length > pieceKey.length;
 }
 
 function fits(answer, prompt) {
@@ -196,6 +199,13 @@ function forgetLibrary(prompt, key) {
 function wipeInput(key) {
   const input = answerInput();
   if (!input || norm(input.value) !== key) return;
+  blankInput();
+}
+
+function blankInput() {
+  state.typing = "";
+  const input = document.querySelector('input[aria-label="Your answer"]');
+  if (!input || !input.value) return;
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
   let current = input.value;
   while (current.length) {
@@ -253,6 +263,7 @@ function playable(tierId) {
 }
 
 const BASE_LADDER = ["plankton", "schooler", "rare", "deepcut", "krillion"];
+const ASCENDANT_WEIGHT = { plankton: 30, schooler: 30, rare: 20, deepcut: 15, krillion: 5 };
 
 function scatterBase() {
   const pools = BASE_LADDER.map((id) => playable(id).map((answer) => ({ answer, tier: id })));
@@ -294,29 +305,29 @@ function byLength(list) {
 }
 
 function mixAscendant() {
-  let pools = BASE_LADDER.map((id) => playable(id).map((answer) => ({ answer, tier: id }))).filter((pool) => pool.length);
-  for (const pool of pools) {
-    for (let index = pool.length - 1; index > 0; index -= 1) {
+  const pools = BASE_LADDER.map((id) => {
+    const answers = playable(id).map((answer) => ({ answer, tier: id }));
+    for (let index = answers.length - 1; index > 0; index -= 1) {
       const swap = Math.floor(Math.random() * (index + 1));
-      const held = pool[index];
-      pool[index] = pool[swap];
-      pool[swap] = held;
+      const held = answers[index];
+      answers[index] = answers[swap];
+      answers[swap] = held;
     }
-  }
-  if (pools.length > 2) {
-    for (let index = pools.length - 1; index > 0; index -= 1) {
-      const swap = Math.floor(Math.random() * (index + 1));
-      const held = pools[index];
-      pools[index] = pools[swap];
-      pools[swap] = held;
-    }
-    const keep = 2 + Math.floor(Math.random() * (pools.length - 1));
-    pools = pools.slice(0, keep);
-  }
+    return { weight: ASCENDANT_WEIGHT[id], answers };
+  }).filter((pool) => pool.answers.length);
   const list = [];
-  while (pools.some((pool) => pool.length)) {
-    const live = pools.filter((pool) => pool.length);
-    list.push(live[Math.floor(Math.random() * live.length)].shift());
+  while (pools.some((pool) => pool.answers.length)) {
+    const live = pools.filter((pool) => pool.answers.length);
+    let roll = Math.random() * live.reduce((sum, pool) => sum + pool.weight, 0);
+    let pick = live[live.length - 1];
+    for (const pool of live) {
+      roll -= pool.weight;
+      if (roll < 0) {
+        pick = pool;
+        break;
+      }
+    }
+    list.push(pick.answers.shift());
   }
   return list;
 }
@@ -325,13 +336,22 @@ function ascendantList() {
   return lockedOrder("ascPrompt", "ascOrder", mixAscendant);
 }
 
-function streamList() {
-  const deep = byLength(playable("deepcut"));
-  const krillions = byLength(playable("krillion"));
+function mixAdapted() {
+  const deep = playable("deepcut").slice();
+  for (let index = deep.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    const held = deep[index];
+    deep[index] = deep[swap];
+    deep[swap] = held;
+  }
   return [
     ...deep.map((answer) => ({ answer, tier: "deepcut" })),
-    ...krillions.map((answer) => ({ answer, tier: "krillion" })),
+    ...byLength(playable("krillion")).map((answer) => ({ answer, tier: "krillion" })),
   ];
+}
+
+function streamList() {
+  return lockedOrder("streamPrompt", "streamOrder", mixAdapted);
 }
 
 function sleep(ms) {
@@ -393,6 +413,14 @@ function pufferFacingMe() {
 function blowUpOnMe() {
   if (document.querySelector(".ds-edge.danger")) return true;
   return !!document.querySelector(".pf-puffer.furious") && !!document.querySelector(".pf-seat.me.hold");
+}
+
+// Sprite 2 is the red warning. Sprite 3 is the pop. Both mean send now.
+function pufferRed() {
+  if (!document.querySelector(".pf-seat.me.hold") && !blowUpOnMe()) return false;
+  const imgs = [...document.querySelectorAll(".pf-pbody img")];
+  const frame = imgs.findIndex((img) => img.classList.contains("on"));
+  return frame === 2 || frame === 3 || blowUpOnMe();
 }
 
 // Seats sit on a ring. Turn order follows that ring, local player first.
@@ -499,24 +527,24 @@ function mistype(character) {
 }
 
 function typingPace() {
-  if (blowUpOnMe() || popHandsToMe()) return "urgent";
+  if (pufferRed() || popHandsToMe()) return "urgent";
   if (state.mode === "adapted") return "quick";
   return "human";
 }
 
 function leadIn(pace, onTurn) {
   if (pace === "urgent") return 40 + Math.random() * 70;
-  if (pace === "quick") return 80 + Math.random() * 120;
-  if (onTurn) return 120 + Math.random() * 180;
-  return 280 + Math.random() * 460;
+  if (pace === "quick") return 65 + Math.random() * 100;
+  if (onTurn) return 100 + Math.random() * 150;
+  return 230 + Math.random() * 380;
 }
 
 function keyGap(pace, character, index, answer, roll) {
   const tune = pace === "quick"
-    ? { base: 108, swing: 34, burst: 0.3, stall: 0.04, word: 48, floor: 64 }
+    ? { base: 92, swing: 28, burst: 0.3, stall: 0.04, word: 40, floor: 56 }
     : pace === "urgent"
       ? { base: 86, swing: 24, burst: 0.18, stall: 0, word: 24, floor: 54 }
-      : { base: 172, swing: 64, burst: 0.34, stall: 0.1, word: 120, floor: 74 };
+      : { base: 146, swing: 54, burst: 0.34, stall: 0.08, word: 100, floor: 64 };
   let gap = tune.base + (Math.random() - 0.5) * tune.swing;
   if (roll.burst > 0) {
     gap *= 0.56 + Math.random() * 0.16;
@@ -529,21 +557,201 @@ function keyGap(pace, character, index, answer, roll) {
   if (character === " ") gap += tune.word * (0.5 + Math.random() * 0.9);
   else if (prev === " ") gap += tune.word * (0.35 + Math.random() * 0.6);
   if (prev && prev.toLowerCase() === character.toLowerCase()) gap *= 0.74;
-  if (tune.stall && Math.random() < tune.stall) gap += 240 + Math.random() * 420;
+  if (tune.stall && Math.random() < tune.stall) gap += 190 + Math.random() * 320;
   gap += 4 + Math.random() * 17;
   return Math.max(tune.floor, gap);
 }
 
-function answerList() {
-  if (!state.pack?.ok) return [];
-  if (state.mode === "shadows") {
-    const typed = answerInput()?.value.trim() || "";
-    if (typed && !alreadySaid(typed)) return [{ answer: typed, tier: state.tier }];
-    return playable(state.tier).map((answer) => ({ answer, tier: state.tier }));
+const GUESS_WORDS = (
+  "people time year day thing world life hand part child eye woman place work week case point " +
+  "government company number group problem fact water money story month book family house job " +
+  "question night country friend father mother student idea body city information back parent " +
+  "face other school history art party result change morning reason research girl guy moment " +
+  "air teacher force education foot boy age policy process music market sense service area " +
+  "death plan experience society activity road roadblock kitchen phone movie computer language " +
+  "paper sound river plant oil war law bookend difference church member paper plane game " +
+  "food door health person street image tree source news front doorstep wood girlhood " +
+  "quick queen quiet quite quote quarter question quiz quilt quirk quill quality " +
+  "string strong street strike stripe structure stretch spring spray spread " +
+  "start state station star stand stamp staff stage stay stack " +
+  "phone photo phrase physical phrasebook phoenix phraseology " +
+  "under until uncle union unique universe understand " +
+  "over open often other orange order ocean " +
+  "water watch walk wall want warm wave " +
+  "light little life line list live long look love " +
+  "black blue brown green white yellow purple orange " +
+  "apple bread butter cheese chicken coffee sugar salt pepper " +
+  "table chair window garden school summer winter spring autumn " +
+  "happy heavy early every about after again along among " +
+  "because before between during without within toward " +
+  "running jumping walking talking singing playing working " +
+  "bigger smaller faster slower higher lower longer shorter " +
+  "nation action section station question mention position " +
+  "friendship something anything everything nothing someone " +
+  "beautiful wonderful terrible possible available different " +
+  "morning evening afternoon yesterday tomorrow tonight " +
+  "elephant octopus kangaroo giraffe penguin dolphin " +
+  "castle bridge forest desert island mountain valley river " +
+  "silver golden copper bronze crystal diamond " +
+  "puzzle bottle candle mirror basket pocket button " +
+  "dragon tiger horse rabbit monkey panda zebra " +
+  "cloud storm rain snow wind thunder lightning " +
+  "music dance paint write count build carry " +
+  "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike " +
+  "november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu " +
+  "zebra zero zone zinc zoo zoom " +
+  "xenon xylem xylophone " +
+  "yacht yellow yoga young youth " +
+  "wizard whale wheat wheel whisper " +
+  "violet violin village vinegar volcano " +
+  "umbrella uncle under uniform " +
+  "treasure trophy trumpet tunnel " +
+  "squirrel square squeeze squish " +
+  "rocket robot rocketship " +
+  "pretzel printer private problem " +
+  "oatmeal object observe october " +
+  "nectar needle nephew nickel " +
+  "muffin muscle museum mustard " +
+  "laptop lemon letter lettuce " +
+  "jacket jelly jewel jigsaw " +
+  "iceberg iguana inch insect " +
+  "hammer harbor hazard health " +
+  "galaxy garlic gentle giant " +
+  "fabric falcon family famous " +
+  "eagle earth eight elbow " +
+  "dagger daisy danger dancer " +
+  "cabin cactus camera candle " +
+  "bacon badge bakery balloon " +
+  "able acid across actor actual " +
+  "ending helping jumping landing painting reading singing thinking " +
+  "played stayed walked talked worked looked " +
+  "boxes buses wishes dishes foxes " +
+  "pretty empty happy angry hungry " +
+  "contain containable containment " +
+  "phrase phrases phrasing " +
+  "begin beginning begins " +
+  "final finally finals " +
+  "extra extreme extremely " +
+  "micro microwave microscope " +
+  "super supermarket superman " +
+  "inter internet internal " +
+  "trans transfer transport " +
+  "submarine subway subject " +
+  "preview prevent prepare " +
+  "replay return rewrite " +
+  "unlock unkind unlike " +
+  "dislike discover display"
+).split(/\s+/);
+
+const GUESS_HEADS = ["a", "be", "con", "de", "dis", "e", "ex", "in", "mis", "non", "out", "over", "pre", "pro", "re", "un"];
+const GUESS_TAILS = ["a", "e", "o", "y", "s", "es", "ed", "er", "ing", "ly", "al", "en", "ic", "or", "age", "ate", "ion", "ment", "ness", "able", "ish", "ful", "ous", "ive"];
+
+function patternPrompt(prompt) {
+  const rules = constraintsOf(prompt);
+  if (!rules.starts.length && !rules.ends.length && !rules.holds.length) return false;
+  const stripped = String(prompt || "")
+    .toLowerCase()
+    .replace(/start(?:s|ing)? and end(?:s|ing)? with [^.(]+/g, " ")
+    .replace(/(?:start(?:s|ing)?|begin(?:s|ning)?)\s+with [^.(]+/g, " ")
+    .replace(/end(?:s|ing)?\s+(?:with|in) [^.(]+/g, " ")
+    .replace(/contain(?:s|ing)? [^.(]+/g, " ")
+    .replace(/\b(a|an|the|word|words|something|anything|that|which|who|letter|letters|phrase|of|or|and|with|in|for|to)\b/g, " ")
+    .replace(/[^a-z]+/g, " ")
+    .trim();
+  return stripped.length < 3;
+}
+
+function guessReady() {
+  return patternPrompt(state.prompt) && state.loading !== state.prompt;
+}
+
+function buildGuesses(prompt) {
+  const found = [];
+  const seen = new Set();
+  const add = (word) => {
+    if (found.length >= 36) return;
+    const clean = String(word || "").toLowerCase().replace(/[^a-z]/g, "");
+    if (clean.length < 2 || clean.length > 24) return;
+    const key = norm(clean);
+    if (!key || seen.has(key) || alreadySaid(clean) || !fits(clean, prompt)) return;
+    seen.add(key);
+    found.push({ answer: clean, tier: "guess" });
+  };
+  for (const word of GUESS_WORDS) add(word);
+  const rules = constraintsOf(prompt);
+  const bits = (list) => {
+    const out = [];
+    for (const piece of list) {
+      if (piece.kind === "vowel") out.push("a", "e", "i", "o", "u");
+      else if (piece.kind === "consonant") out.push("b", "c", "d", "f", "g", "h", "j", "k", "l", "m", "n", "p", "r", "s", "t", "v", "w", "y", "z");
+      else {
+        const value = piece.value.replace(/[^a-z]/g, "");
+        if (value) out.push(value);
+      }
+    }
+    return out;
+  };
+  const starts = bits(rules.starts);
+  const ends = bits(rules.ends);
+  const holds = bits(rules.holds);
+  const pin = (body, where) => {
+    if (!rules.letters) return [body];
+    if (body.length > rules.letters) return [];
+    const need = rules.letters - body.length;
+    const pad = "aeiou";
+    let extra = "";
+    while (extra.length < need) extra += pad[extra.length % pad.length];
+    if (where === "end") return [extra + body];
+    if (where === "hold" && need) {
+      const left = extra.slice(0, Math.ceil(need / 2));
+      return [left + body + extra.slice(left.length)];
+    }
+    return [body + extra];
+  };
+  const plant = (body, where) => {
+    for (const word of pin(body, where)) add(word);
+  };
+  for (const start of starts.length ? starts : [""]) {
+    for (const end of ends.length ? ends : [""]) {
+      for (const hold of holds.length ? holds : [""]) {
+        if (!start && !end && !hold) continue;
+        if (start && !end && !hold) for (const tail of GUESS_TAILS) plant(start + tail, "start");
+        else if (end && !start && !hold) for (const head of GUESS_HEADS) plant(head + end, "end");
+        else if (hold && !start && !end) {
+          for (const head of GUESS_HEADS) for (const tail of GUESS_TAILS) plant(head + hold + tail, "hold");
+        } else {
+          plant(start + hold + end, start ? "start" : end ? "end" : "hold");
+          if (start && end && !hold) for (const mid of ["t", "l", "n", "r", "s", "m"]) plant(start + mid + end, "start");
+        }
+        if (found.length >= 36) return found;
+      }
+    }
   }
-  if (state.mode === "adapted") return streamList();
-  if (state.mode === "ascendant") return ascendantList();
-  return baseList();
+  return found;
+}
+
+function guessList() {
+  if (!guessReady()) return [];
+  if (state.guessPrompt !== state.prompt || !state.guessOrder) {
+    state.guessPrompt = state.prompt;
+    state.guessOrder = buildGuesses(state.prompt);
+  }
+  return state.guessOrder.filter((item) => !alreadySaid(item.answer) && fits(item.answer, state.prompt));
+}
+
+function answerList() {
+  let queued = [];
+  if (state.pack?.ok) {
+    if (state.mode === "shadows") {
+      const typed = answerInput()?.value.trim() || "";
+      if (typed && !alreadySaid(typed)) return [{ answer: typed, tier: state.tier }];
+      queued = playable(state.tier).map((answer) => ({ answer, tier: state.tier }));
+    } else if (state.mode === "adapted") queued = streamList();
+    else if (state.mode === "ascendant") queued = ascendantList();
+    else queued = baseList();
+  }
+  if (queued.length) return queued;
+  return guessList();
 }
 
 async function writeAnswer(answer, human, token) {
@@ -571,9 +779,21 @@ async function writeAnswer(answer, human, token) {
   input.focus();
   state.typing = "";
   const roll = { burst: 0 };
+  const letters = [...answer];
+  const flush = (built) => {
+    const done = [...built].length;
+    for (let index = done; index < letters.length; index += 1) {
+      built += letters[index];
+      state.typing = built;
+      paint(built, letters[index], false);
+    }
+    state.typing = "";
+    return norm(answerInput()?.value) === norm(answer) ? "ready" : "wait";
+  };
   let pace = typingPace();
   let pauseUntil = Date.now() + leadIn(pace, myTurn());
   while (Date.now() < pauseUntil) {
+    if (pufferRed()) return flush("");
     const nextPace = typingPace();
     if (nextPace === "urgent") {
       pace = "urgent";
@@ -585,7 +805,6 @@ async function writeAnswer(answer, human, token) {
     if (stopped) return stopped;
     await sleep(30);
   }
-  const letters = [...answer];
   let slipAt = -1;
   if (human && letters.length >= 5 && Math.random() < 0.28) {
     const spots = [];
@@ -594,6 +813,7 @@ async function writeAnswer(answer, human, token) {
   }
   let built = "";
   for (let index = 0; index < letters.length; index += 1) {
+    if (pufferRed()) return flush(built);
     const stopped = await halt();
     if (stopped) return stopped;
     const character = letters[index];
@@ -621,7 +841,7 @@ async function writeAnswer(answer, human, token) {
     await sleep(keyGap(pace, character, index, answer, roll));
   }
   pace = typingPace();
-  await sleep(pace === "urgent" ? 30 + Math.random() * 40 : pace === "quick" ? 60 + Math.random() * 80 : 100 + Math.random() * 170);
+  await sleep(pace === "urgent" ? 30 + Math.random() * 40 : pace === "quick" ? 50 + Math.random() * 65 : 80 + Math.random() * 140);
   const stop = await halt();
   if (stop) return stop;
   state.typing = "";
@@ -640,7 +860,7 @@ async function sendReady(answer, token, human) {
   if (!input || norm(input.value) !== norm(answer)) return "hold";
   let button = null;
   const started = Date.now();
-  const urgent = blowUpOnMe() || popHandsToMe();
+  const urgent = pufferRed() || popHandsToMe();
   while (Date.now() - started < (urgent ? 1700 : 350)) {
     if (!due()) return "hold";
     const stolen = taken(answer, token);
@@ -682,7 +902,7 @@ function answerFailed(answer) {
 async function keepAnswers() {
   if (state.busy) return;
   if (state.mode === "shadows" && !blowUpOnMe() && !popHandsToMe()) return;
-  if (!state.pack?.ok) {
+  if (!state.pack?.ok && !guessReady()) {
     state.status = state.pack?.error || "Still scraping.";
     render();
     return;
@@ -730,7 +950,11 @@ async function keepAnswers() {
     }
     const list = answerList();
     if (!list.length) {
-      state.status = state.mode === "adapted" ? "No deep cuts or krillions left." : "Every scraped answer in this category is already out.";
+      state.status = patternPrompt(state.prompt)
+        ? "No guesses left for this pattern."
+        : state.mode === "adapted"
+          ? "No deep cuts or krillions left."
+          : "Every scraped answer in this category is already out.";
       if (bar) await clearAnswer(token, human());
       break;
     }
@@ -744,7 +968,7 @@ async function keepAnswers() {
       if (wrote === "said" || wrote === "stopped") continue;
       if (wrote !== "ready") break;
     }
-    const urgent = blowUpOnMe();
+    const urgent = pufferRed();
     const handed = popHandsToMe();
     if (handed && !popSeen) {
       popSeen = true;
@@ -886,6 +1110,7 @@ function harvestOthers() {
 }
 
 function tierMeta(id) {
+  if (id === "guess") return { id: "guess", label: "Guess", color: "#e7e1d6" };
   return TIERS.find((tier) => tier.id === id) || TIERS[0];
 }
 
@@ -1039,7 +1264,7 @@ function render() {
   modes.className = "modes bar";
   for (const [id, label, title] of [
     ["base", "Base", "Base Form. Mostly this tier, with a few from the next. Sends while the puffer faces you."],
-    ["adapted", "Adapted", "Adapted Mode. Short deep cuts, then longer ones, then krillions."],
+    ["adapted", "Adapted", "Adapted Mode. Deep cuts in a mixed order, then krillions from short to long."],
     ["shadows", "Shadows", "Ten Shadows. Pick a tier, then an answer. You send."],
   ]) {
     const node = button("choice" + (state.mode === id ? " on" : ""), label);
@@ -1056,7 +1281,7 @@ function render() {
   const ascendant = document.createElement("div");
   ascendant.className = "modes bar ascendant-row";
   const ascendantButton = button("choice" + (state.mode === "ascendant" ? " on" : ""), "Ascendant");
-  ascendantButton.title = "Ascendant. Plays like a normal player: a random mix of tiers, each with an equal chance. Sends while the puffer faces you.";
+  ascendantButton.title = "Ascendant. Plays like a normal player: 30% plankton, 30% schooler, 20% rare, 15% deep cut, 5% krillion. Sends while the puffer faces you.";
   ascendantButton.addEventListener("click", () => {
     state.mode = "ascendant";
     save();
@@ -1154,7 +1379,8 @@ function render() {
   } else if (state.mode === "adapted") {
     const list = document.createElement("div");
     list.className = "list";
-    const upcoming = streamList().slice(0, 8);
+    const queued = state.pack?.ok ? streamList() : [];
+    const upcoming = (queued.length ? queued : guessList()).slice(0, 8);
     if (!upcoming.length) {
       const empty = document.createElement("p");
       empty.className = "meta";
@@ -1184,9 +1410,11 @@ function render() {
     list.appendChild(go);
     scroll.appendChild(list);
   } else if (state.mode === "ascendant") {
-    showComing(ascendantList().slice(0, 6), "No answers left in this category.");
+    const queued = state.pack?.ok ? ascendantList() : [];
+    showComing((queued.length ? queued : guessList()).slice(0, 6), "No answers left in this category.");
   } else {
-    showComing(state.pack ? baseList().slice(0, 6) : [], "No answers left in this category.");
+    const queued = state.pack?.ok ? baseList() : [];
+    showComing((queued.length ? queued : guessList()).slice(0, 6), "No answers left in this category.");
   }
 
   function showComing(upcoming, emptyText) {
@@ -1382,6 +1610,11 @@ async function scrape(prompt, force) {
     state.loading = prompt;
     state.scrapeFor = prompt;
     if (norm(state.prompt) !== norm(prompt)) {
+      if (state.prompt) {
+        typingAbort += 1;
+        state.queued = "";
+        blankInput();
+      }
       state.said = new Set();
       state.wrong = new Set();
       state.burned = new Set();
@@ -1496,8 +1729,9 @@ let holdAuto = false;
 function tryAuto() {
   if (state.busy) return;
   if (state.mode === "adapted" && holdAuto) return;
-  if (!state.pack?.ok || !answerInput()) return;
+  if (!answerInput()) return;
   if (state.mode === "shadows" && !blowUpOnMe() && !popHandsToMe()) return;
+  if (!state.pack?.ok && !guessReady()) return;
   if (!answerList().length) return;
   keepAnswers();
 }
@@ -1634,7 +1868,10 @@ saidObserver = new MutationObserver(() => {
     stopExtension();
     return;
   }
-  if (!onParty() || !harvestOthers()) return;
+  if (!onParty()) return;
+  const nextPrompt = currentPrompt();
+  if (nextPrompt && nextPrompt !== state.prompt) scrape(nextPrompt);
+  if (!harvestOthers()) return;
   if (state.busy || !state.open) return;
   cancelAnimationFrame(saidFrame);
   saidFrame = requestAnimationFrame(() => {
