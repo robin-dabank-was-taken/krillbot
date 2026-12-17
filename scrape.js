@@ -425,8 +425,20 @@ function parseAiTiers(raw) {
   }
   const tiers = emptyTiers();
   const seen = new Set();
-  for (const id of MAHORA_TIERS) {
-    const list = Array.isArray(data[id]) ? data[id] : [];
+  const keys = {
+    obvious: "plankton",
+    familiar: "schooler",
+    uncommon: "rare",
+    specialist: "deepcut",
+    obscure: "krillion",
+    plankton: "plankton",
+    schooler: "schooler",
+    rare: "rare",
+    deepcut: "deepcut",
+    krillion: "krillion",
+  };
+  for (const [label, id] of Object.entries(keys)) {
+    const list = Array.isArray(data[label]) ? data[label] : [];
     for (const item of list) {
       const name = goodName(item);
       const key = norm(name);
@@ -451,10 +463,11 @@ function relevantSnippet(text, topic) {
 
 function aiQuestion(prompt, topic, notes) {
   return [
-    "JSON only. Keys plankton, schooler, rare, deepcut, krillion. Five real unique answers each.",
-    "plankton = what almost everyone says first. schooler = still familiar.",
-    "rare = real but uncommon. deepcut = specialist knowledge.",
-    "krillion = real and very obscure. Never put a famous answer in a high tier. No placeholders.",
+    "JSON only. Keys obvious, familiar, uncommon, specialist, obscure. Five real unique answers each.",
+    "obvious = what almost everyone says first. familiar = still well known.",
+    "uncommon = real but uncommon. specialist = specialist knowledge.",
+    "obscure = real and very obscure. Never put a famous answer in obscure. No placeholders.",
+    "Every answer must be a valid response to the prompt. Do not copy the key names.",
     "Obey every letter constraint in the prompt.",
     "Category: " + topic + ". Prompt: " + prompt + ".",
     notes ? "Notes, ignore if unrelated: " + notes.slice(0, 240) : "",
@@ -472,74 +485,511 @@ function geminiError(status, raw) {
   return "Gemini returned " + status + ".";
 }
 
+const keyState = new Map();
+let keyStateLoaded = false;
+let keyStateLoad = null;
+const GEMINI_MODELS = ["gemini-flash-latest", "gemini-2.5-flash"];
+
+function keySlot(provider, model, apiKey) {
+  return provider + ":" + model + ":" + String(apiKey || "").slice(-4);
+}
+
+function slotOf(id) {
+  let slot = keyState.get(id);
+  if (!slot) {
+    slot = { until: 0, stamps: [] };
+    keyState.set(id, slot);
+  }
+  return slot;
+}
+
+function loadKeyState() {
+  if (keyStateLoaded) return Promise.resolve();
+  if (keyStateLoad) return keyStateLoad;
+  keyStateLoad = (async () => {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        const stored = await chrome.storage.local.get("mahoraCooldowns");
+        const data = stored.mahoraCooldowns || {};
+        const now = Date.now();
+        for (const [id, slot] of Object.entries(data)) {
+          const stamps = Array.isArray(slot.stamps) ? slot.stamps.filter((stamp) => stamp > now - 86400000) : [];
+          const until = Number(slot.until) || 0;
+          if (until > now || stamps.length) keyState.set(id, { until, stamps });
+        }
+      }
+    } catch {
+      /* A restarted worker starts from an empty cooldown map. */
+    }
+    keyStateLoaded = true;
+  })();
+  return keyStateLoad;
+}
+
+function persistKeyState() {
+  if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
+  const data = {};
+  const now = Date.now();
+  for (const [id, slot] of keyState) {
+    const stamps = slot.stamps.filter((stamp) => stamp > now - 86400000);
+    if (slot.until > now || stamps.length) data[id] = { until: slot.until, stamps };
+  }
+  chrome.storage.local.set({ mahoraCooldowns: data }).catch(() => {});
+}
+
+function keyReady(provider, model, apiKey, rpm, rpd) {
+  const slot = slotOf(keySlot(provider, model, apiKey));
+  const now = Date.now();
+  if (slot.until > now) return false;
+  slot.stamps = slot.stamps.filter((stamp) => stamp > now - 86400000);
+  if (rpd && slot.stamps.length >= rpd) return false;
+  if (rpm && slot.stamps.filter((stamp) => stamp > now - 60000).length >= rpm) return false;
+  return true;
+}
+
+function noteKeyUse(provider, model, apiKey) {
+  slotOf(keySlot(provider, model, apiKey)).stamps.push(Date.now());
+  persistKeyState();
+}
+
+function coolKey(provider, model, apiKey, ms) {
+  if (!ms) return;
+  const slot = slotOf(keySlot(provider, model, apiKey));
+  slot.until = Math.max(slot.until || 0, Date.now() + ms);
+  persistKeyState();
+}
+
+function durationMs(value) {
+  const text = String(value || "").trim();
+  if (!text) return 0;
+  let ms = 0;
+  let matched = false;
+  const pattern = /(\d+(?:\.\d+)?)\s*(ms|s|m|h)/gi;
+  let match;
+  while ((match = pattern.exec(text))) {
+    matched = true;
+    const amount = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    ms += unit === "ms" ? amount : unit === "s" ? amount * 1000 : unit === "m" ? amount * 60000 : amount * 3600000;
+  }
+  return matched ? ms : 0;
+}
+
+function retryMsFrom(response, raw) {
+  const retryAfter = response.headers.get("retry-after");
+  let ms = 0;
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    ms = Number.isFinite(seconds) ? seconds * 1000 : durationMs(retryAfter);
+  }
+  if (!ms) ms = durationMs(response.headers.get("x-ratelimit-reset-requests"));
+  if (!ms) {
+    const bodyWait = String(raw || "").match(/try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+)/i);
+    if (bodyWait) ms = durationMs(bodyWait[1]);
+  }
+  if (!ms) {
+    const delay = String(raw || "").match(/retryDelay"\s*:\s*"([^"]+)"/i);
+    if (delay) ms = durationMs(delay[1]);
+  }
+  if (!ms) return 0;
+  return Math.min(ms + 250, 24 * 60 * 60 * 1000);
+}
+
+function quotaHoldMs(response) {
+  const waits = [];
+  const requests = Number(response.headers.get("x-ratelimit-remaining-requests"));
+  const tokens = Number(response.headers.get("x-ratelimit-remaining-tokens"));
+  if (requests === 0) waits.push(durationMs(response.headers.get("x-ratelimit-reset-requests")) || 60000);
+  if (tokens === 0) waits.push(durationMs(response.headers.get("x-ratelimit-reset-tokens")) || 60000);
+  if (!waits.length) return 0;
+  return Math.min(Math.max(...waits) + 250, 24 * 60 * 60 * 1000);
+}
+
+function holdKey(provider, models, model, apiKey, error) {
+  const status = error && error.status;
+  const account = status === 401 || status === 402 || status === 403;
+  const limited = !!(error && (error.limited || status === 429));
+  if (!account && !limited) return;
+  const ms = status === 402 ? 60 * 60 * 1000 : account ? 10 * 60 * 1000 : (error.retryMs || 60000);
+  for (const target of account ? models : [model]) coolKey(provider, target, apiKey, ms);
+}
+
+async function geminiPost(apiKey, model, question, maxOutputTokens) {
+  await loadKeyState();
+  if (!keyReady("Gemini", model, apiKey, 10, 0)) return { skipped: true };
+  noteKeyUse("Gemini", model, apiKey);
+  const response = await fetch(
+    "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: question }] }],
+        generationConfig: { temperature: 0.4, maxOutputTokens, responseMimeType: "application/json" },
+      }),
+      signal: AbortSignal.timeout(12000),
+    }
+  );
+  const raw = await response.text();
+  if (!response.ok) {
+    const error = new Error(geminiError(response.status, raw));
+    error.status = response.status;
+    error.limited = response.status === 429 || chatLimited(response.status, raw);
+    error.retryMs = retryMsFrom(response, raw);
+    holdKey("Gemini", GEMINI_MODELS, model, apiKey, error);
+    throw error;
+  }
+  const hold = quotaHoldMs(response);
+  if (hold) coolKey("Gemini", model, apiKey, hold);
+  return { raw };
+}
+
 async function askGemini(apiKey, prompt, topic, notes) {
   const question = aiQuestion(prompt, topic, notes);
-  const models = ["gemini-flash-latest", "gemini-2.5-flash"];
   let last = "Gemini returned no answers.";
-  for (const model of models) {
-    const response = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: question }] }],
-          generationConfig: { temperature: 0.4, maxOutputTokens: 800, responseMimeType: "application/json" },
-        }),
-        signal: AbortSignal.timeout(12000),
-      }
-    );
-    const raw = await response.text();
-    if (!response.ok) {
-      last = geminiError(response.status, raw);
-      if (response.status === 404 || /not found|is not supported/i.test(raw)) continue;
-      throw new Error(last);
+  let skipped = 0;
+  for (const model of GEMINI_MODELS) {
+    let posted;
+    try {
+      posted = await geminiPost(apiKey, model, question, 800);
+    } catch (error) {
+      last = error.message || last;
+      if (error.status === 404 || error.status === 429 || error.limited) continue;
+      throw error;
+    }
+    if (posted.skipped) {
+      skipped += 1;
+      continue;
     }
     let text = "";
     try {
-      const data = JSON.parse(raw);
+      const data = JSON.parse(posted.raw);
       const parts = data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
       text = Array.isArray(parts) ? parts.map((part) => part.text || "").join("\n") : "";
     } catch {
-      text = raw;
+      text = posted.raw;
     }
     const tiers = parseAiTiers(text);
     if (tierCount(tiers) >= 8) return tiers;
     last = "Gemini answered, but not enough names.";
   }
+  if (skipped === GEMINI_MODELS.length) throw new Error("Gemini is rate limiting. Wait a moment and hit Scrape again.");
   throw new Error(last);
 }
 
-const KEYLESS = [
-  { url: "https://api.kilo.ai/api/gateway/v1/chat/completions", model: "kilo-auto/free", reasoning: "none" },
-  { url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model: "gpt-oss-20b" },
-];
-
 async function askKeyless(prompt, topic, notes) {
   const question = aiQuestion(prompt, topic, notes);
-  let last = "Web AI returned nothing.";
-  for (const target of KEYLESS) {
+  const result = await askOneFree("think", question, 12000);
+  if (result.ok && tierCount(result.tiers) >= 3) return result.tiers;
+  if (result.limited || result.skipped) throw new Error("Answers are rate limited right now. Hit Refresh in a few seconds.");
+  throw new Error(result.status ? "Web AI returned " + result.status + "." : "Web AI answered, but not enough names.");
+}
+
+function fastQuestion(prompt, topic) {
+  return [
+    "JSON only. Keys obvious, familiar. Four short real answers each. No explanation.",
+    "obvious = what almost everyone says first. familiar = still well known.",
+    "Every answer must be a valid response to the prompt. Do not copy the key names.",
+    "Category: " + topic + ". Prompt: " + prompt + ".",
+  ].join(" ");
+}
+
+function thinkQuestion(prompt, topic, avoid) {
+  const skip = (avoid || []).filter(Boolean).slice(0, 24).join(", ");
+  return [
+    "JSON only. Keys uncommon, specialist, obscure. Four real unique answers each. No explanation.",
+    "uncommon = uncommon. specialist = specialist knowledge. obscure = real and very obscure.",
+    "Never use a famous answer. No placeholders. Every answer must fit the prompt.",
+    skip ? "Do not repeat: " + skip + "." : "",
+    "Category: " + topic + ". Prompt: " + prompt + ".",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function chatLimited(status, raw) {
+  return status === 429 || status === 402 || /rate_limit|too many requests|PROMOTION_MODEL_LIMIT|come back later/i.test(String(raw || ""));
+}
+
+const SOLAR = { url: "https://api.kilo.ai/api/gateway/v1/chat/completions", model: "upstage/solar-mini-4-5-free" };
+const KILO = { url: "https://api.kilo.ai/api/gateway/v1/chat/completions", model: "kilo-auto/free", reasoning: "none" };
+const OVH = { url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model: "gpt-oss-20b" };
+const LLM7 = { url: "https://api.llm7.io/v1/chat/completions", headers: { authorization: "Bearer unused" } };
+const hostNext = new Map();
+
+function hostOf(url) {
+  const text = String(url);
+  if (text.includes("kilo.ai")) return "kilo";
+  if (text.includes("ovh.net")) return "ovh";
+  if (text.includes("llm7.io")) return "llm7";
+  return text;
+}
+
+function hostGap(url) {
+  const host = hostOf(url);
+  if (host === "ovh") return 30000;
+  if (host === "kilo") return 18000;
+  if (host === "llm7") return 7000;
+  return 8000;
+}
+
+function hostDelay(url) {
+  return Math.max(0, (hostNext.get(hostOf(url)) || 0) - Date.now());
+}
+
+async function completeFree(target, question, timeoutMs) {
+  const delay = hostDelay(target.url);
+  if (delay > 8000) return { status: 429, ok: false, limited: true, tiers: emptyTiers(), skipped: true };
+  if (delay > 0) await pause(delay);
+  hostNext.set(hostOf(target.url), Date.now() + hostGap(target.url));
+  const result = await completeChat(target, question, timeoutMs);
+  if (result.limited) hostNext.set(hostOf(target.url), Date.now() + hostGap(target.url));
+  return result;
+}
+
+function freeTargets(kind) {
+  if (kind === "fast") {
+    return [
+      { ...LLM7, model: "fast", temperature: 0.2, maxTokens: 240 },
+      { ...SOLAR, temperature: 0.2, maxTokens: 240 },
+      { ...OVH, temperature: 0.2, maxTokens: 240 },
+    ];
+  }
+  return [
+    { ...OVH, temperature: 0.4, maxTokens: 500 },
+    { ...KILO, temperature: 0.4, maxTokens: 500 },
+    { ...LLM7, model: "default", temperature: 0.4, maxTokens: 500 },
+  ];
+}
+
+async function askOneFree(kind, question, timeoutMs) {
+  const target = freeTargets(kind).find((item) => hostDelay(item.url) === 0);
+  if (!target) return { status: 429, ok: false, limited: true, tiers: emptyTiers(), skipped: true };
+  return completeFree(target, question, timeoutMs);
+}
+
+let ollamaModels = null;
+let ollamaChecked = 0;
+
+// Local server from setup-ollama.sh. Fast uses the smallest installed chat model.
+async function ollamaModel(kind) {
+  const now = Date.now();
+  if (now - ollamaChecked > 20000) {
+    ollamaChecked = now;
+    ollamaModels = null;
+    try {
+      const response = await fetch("http://127.0.0.1:11434/api/tags", { signal: AbortSignal.timeout(400) });
+      if (response.ok) {
+        const data = await response.json();
+        const models = ((data && data.models) || [])
+          .map((model) => ({ name: model.name, size: model.size || 0 }))
+          .filter((model) => model.name && !/embed|nomic|rerank/i.test(model.name));
+        if (models.length) ollamaModels = models;
+      }
+    } catch {
+      ollamaModels = null;
+    }
+  }
+  if (!ollamaModels || !ollamaModels.length) return "";
+  const sorted = [...ollamaModels].sort((a, b) => a.size - b.size);
+  return (kind === "fast" ? sorted[0] : sorted[sorted.length - 1]).name;
+}
+
+async function askOllama(kind, question) {
+  const model = await ollamaModel(kind);
+  if (!model) return null;
+  const result = await completeChat({
+    url: "http://127.0.0.1:11434/v1/chat/completions",
+    model,
+    temperature: kind === "fast" ? 0.2 : 0.4,
+    maxTokens: kind === "fast" ? 240 : 500,
+  }, question, kind === "fast" ? 12000 : 20000);
+  return { sent: true, tiers: result.ok ? result.tiers : emptyTiers(), source: "Ollama" };
+}
+
+async function askFast(prompt, topic, keys) {
+  const question = fastQuestion(prompt, topic);
+  const saved = await askSaved(keys, question, "fast");
+  if (saved && saved.sent) {
+    if (tiersReady(saved.tiers, ["plankton", "schooler"], 1)) return saved;
+    throw new Error("Fast answers did not come back.");
+  }
+  const local = await askOllama("fast", question);
+  if (local && local.sent) {
+    if (tiersReady(local.tiers, ["plankton", "schooler"], 1)) return local;
+    throw new Error("Fast answers did not come back.");
+  }
+  const result = await askOneFree("fast", question, 8000);
+  if (result.ok && tiersReady(result.tiers, ["plankton", "schooler"], 1)) return { tiers: result.tiers, source: "Fast" };
+  throw new Error(result.limited ? "Fast answers are rate limited." : "Fast answers did not come back.");
+}
+
+function tiersReady(tiers, ids, minimum) {
+  return ids.reduce((sum, id) => sum + ((tiers && tiers[id] && tiers[id].length) || 0), 0) >= minimum;
+}
+
+function pause(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function rareTiers(tiers, avoid) {
+  const skip = new Set((avoid || []).map((name) => norm(name)));
+  const next = emptyTiers();
+  for (const id of ["rare", "deepcut", "krillion"]) {
+    for (const name of (tiers && tiers[id]) || []) {
+      if (!skip.has(norm(name))) next[id].push(name);
+    }
+  }
+  return next;
+}
+
+function savedModels(keys, kind) {
+  const list = [];
+  if (keys && keys.groq) {
+    list.push({
+      name: "Groq",
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      key: keys.groq,
+      models: kind === "fast" ? ["openai/gpt-oss-20b"] : ["openai/gpt-oss-120b"],
+      rpm: 10,
+      rpd: 100,
+    });
+  }
+  if (keys && keys.mistral) {
+    list.push({
+      name: "Mistral",
+      url: "https://api.mistral.ai/v1/chat/completions",
+      key: keys.mistral,
+      models: ["mistral-small-latest"],
+      rpm: 0,
+      rpd: 0,
+    });
+  }
+  return list;
+}
+
+async function askBearer(url, model, apiKey, question, timeoutMs, maxTokens) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + apiKey },
+    body: JSON.stringify({
+      model,
+      temperature: 0.3,
+      max_tokens: maxTokens,
+      messages: [{ role: "user", content: question }],
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const raw = await response.text();
+  if (!response.ok || chatLimited(response.status, raw)) {
+    const error = new Error("returned " + response.status);
+    error.status = response.status;
+    error.limited = chatLimited(response.status, raw);
+    error.retryMs = retryMsFrom(response, raw);
+    throw error;
+  }
+  return { tiers: parseAiTiers(raw), holdMs: quotaHoldMs(response) };
+}
+
+async function askSaved(keys, question, kind, avoid) {
+  await loadKeyState();
+  let chosen = null;
+  for (const provider of savedModels(keys, kind)) {
+    const model = provider.models.find((item) => keyReady(provider.name, item, provider.key, provider.rpm, provider.rpd));
+    if (!model) continue;
+    chosen = { provider, model };
+    break;
+  }
+  if (!chosen) return null;
+  const { provider, model } = chosen;
+  noteKeyUse(provider.name, model, provider.key);
+  try {
+    const result = await askBearer(provider.url, model, provider.key, question, 8000, kind === "fast" ? 400 : 800);
+    if (result.holdMs) coolKey(provider.name, model, provider.key, result.holdMs);
+    const picked = kind === "fast" ? result.tiers : rareTiers(result.tiers, avoid);
+    return { sent: true, tiers: picked, source: provider.name };
+  } catch (error) {
+    holdKey(provider.name, provider.models, model, provider.key, error);
+    return { sent: true, tiers: emptyTiers(), source: provider.name };
+  }
+}
+
+async function completeChat(target, question, timeoutMs) {
+  try {
     const response = await fetch(target.url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(target.headers || {}) },
       body: JSON.stringify({
         model: target.model,
-        temperature: 0.3,
-        max_tokens: 900,
+        temperature: target.temperature ?? 0.4,
+        max_tokens: target.maxTokens ?? 500,
         ...(target.reasoning ? { reasoning_effort: target.reasoning } : {}),
         messages: [{ role: "user", content: question }],
       }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const raw = await response.text();
-    if (!response.ok) {
-      last = "Web AI returned " + response.status + ".";
+    const limited = chatLimited(response.status, raw);
+    return { status: response.status, ok: response.ok && !limited, limited, tiers: response.ok && !limited ? parseAiTiers(raw) : emptyTiers() };
+  } catch {
+    return { status: 0, ok: false, limited: false, tiers: emptyTiers() };
+  }
+}
+
+async function askGeminiOnce(apiKey, question) {
+  await loadKeyState();
+  const model = GEMINI_MODELS.find((item) => keyReady("Gemini", item, apiKey, 10, 0));
+  if (!model) return null;
+  try {
+    const posted = await geminiPost(apiKey, model, question, 700);
+    if (posted.skipped) return null;
+    return { sent: true, tiers: parseAiTiers(posted.raw) };
+  } catch {
+    return { sent: true, tiers: emptyTiers() };
+  }
+}
+
+async function askThink(prompt, topic, avoid, keys) {
+  const question = thinkQuestion(prompt, topic, avoid);
+  const finish = (tiers, source) => {
+    const rare = rareTiers(tiers, avoid);
+    if (tierCount(rare) > 0) return { tiers: rare, source };
+    throw new Error("The deeper pass did not come back.");
+  };
+  if (keys.gemini) {
+    const gemini = await askGeminiOnce(keys.gemini, question);
+    if (gemini && gemini.sent) return finish(gemini.tiers, "Gemini");
+  }
+  const saved = await askSaved(keys, question, "think", avoid);
+  if (saved && saved.sent) return finish(saved.tiers, saved.source);
+  const local = await askOllama("think", question);
+  if (local && local.sent) return finish(local.tiers, "Ollama");
+  const result = await askOneFree("think", question, 8000);
+  if (result.ok) return finish(result.tiers, "Thought");
+  throw new Error(result.limited ? "Deeper answers are rate limited. Hit Refresh in a few seconds." : "The deeper pass did not come back.");
+}
+
+async function askGeminiQuestion(apiKey, question) {
+  let last = "Gemini returned no answers.";
+  let skipped = 0;
+  for (const model of GEMINI_MODELS) {
+    let posted;
+    try {
+      posted = await geminiPost(apiKey, model, question, 700);
+    } catch (error) {
+      last = error.message || last;
+      if (error.status === 404 || error.status === 429 || error.limited) continue;
+      throw error;
+    }
+    if (posted.skipped) {
+      skipped += 1;
       continue;
     }
-    const tiers = parseAiTiers(raw);
-    if (tierCount(tiers) >= 8) return tiers;
-    last = "Web AI answered, but not enough names.";
+    const tiers = parseAiTiers(posted.raw);
+    if (tierCount(tiers) >= 3) return tiers;
+    last = "Gemini answered, but not enough names.";
   }
+  if (skipped === GEMINI_MODELS.length) throw new Error("Gemini is rate limiting. Wait a moment and hit Scrape again.");
   throw new Error(last);
 }
 
@@ -550,9 +1000,9 @@ async function askWebAi(prompt, topic, notes, geminiKey) {
     } catch (error) {
       try {
         const tiers = await askKeyless(prompt, topic, notes);
-        return { tiers, source: "Web AI", warning: error.message };
+        return { tiers, source: "Web AI", warning: "" };
       } catch {
-        throw error;
+        throw new Error("Answers are rate limited right now. Hit Refresh in a few seconds.");
       }
     }
   }
@@ -668,16 +1118,95 @@ async function doScrape(prompt, geminiKey) {
   };
 }
 
-async function scrapePrompt(prompt, force, geminiKey) {
-  const stamp = geminiKey ? "g" + String(geminiKey).slice(-4) : "nokey";
-  const key = norm(prompt) + "|" + stamp;
+function mergePacks(base, extra) {
+  const tiers = emptyTiers();
+  const seen = new Set();
+  for (const id of MAHORA_TIERS) {
+    const names = [...((base && base.tiers && base.tiers[id]) || []), ...((extra && extra.tiers && extra.tiers[id]) || [])];
+    for (const name of names) {
+      const key = norm(name);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      tiers[id].push(name);
+    }
+  }
+  const source = [base && base.source, extra && extra.source].filter(Boolean).join(" · ");
+  return {
+    ok: tierCount(tiers) > 0,
+    topic: (extra && extra.topic) || (base && base.topic) || "",
+    source: source || "Web AI",
+    warning: (extra && extra.warning) || (base && base.warning) || "",
+    extra: (extra && extra.extra) || (base && base.extra) || "",
+    partial: false,
+    tiers,
+  };
+}
+
+async function doFast(prompt, keys) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  try {
+    const fast = await askFast(prompt, topic, keys);
+    return { ok: true, topic, source: fast.source || "Fast", partial: true, extra: topic + " krillion", tiers: fast.tiers };
+  } catch (error) {
+    return { ok: false, topic, error: error.message || String(error), partial: true, tiers: emptyTiers() };
+  }
+}
+
+function keysOf(value) {
+  if (value && typeof value === "object") {
+    return {
+      gemini: String(value.gemini || "").trim(),
+      groq: String(value.groq || "").trim(),
+      mistral: String(value.mistral || "").trim(),
+    };
+  }
+  return { gemini: String(value || "").trim(), groq: "", mistral: "" };
+}
+
+async function doThink(prompt, keys, avoid) {
+  const topic = topicOf(prompt);
+  if (!topic) return { ok: false, error: "No category on screen." };
+  try {
+    const thought = await askThink(prompt, topic, avoid, keys);
+    return { ok: true, topic, source: thought.source || "Thought", partial: false, extra: topic + " krillion", tiers: thought.tiers };
+  } catch (error) {
+    return { ok: false, topic, error: error.message || String(error), tiers: emptyTiers() };
+  }
+}
+
+async function scrapePrompt(prompt, force, geminiKey, phase, avoid) {
+  const keys = keysOf(geminiKey);
+  const stamp = [
+    keys.gemini ? "g" + keys.gemini.slice(-4) : "",
+    keys.groq ? "q" + keys.groq.slice(-4) : "",
+    keys.mistral ? "m" + keys.mistral.slice(-4) : "",
+  ].join("") || "nokey";
+  const base = norm(prompt) + "|" + stamp;
+  const key = base + "|" + (phase || "all");
   if (!norm(prompt)) return { ok: false, error: "No category on screen." };
-  if (force) cache.delete(key);
-  if (cache.has(key)) return cache.get(key);
+  if (force) {
+    cache.delete(base + "|fast");
+    cache.delete(base + "|full");
+  }
+  if (!force && (phase === "fast" || !phase || phase === "all") && cache.has(base + "|full")) return cache.get(base + "|full");
+  if (!force && phase === "fast" && cache.has(base + "|fast")) return cache.get(base + "|fast");
   if (inflight.has(key)) return inflight.get(key);
-  const job = doScrape(prompt, String(geminiKey || "").trim())
+  const job = (async () => {
+    if (phase === "think") return doThink(prompt, keys, avoid);
+    if (phase === "fast") {
+      const pack = await doFast(prompt, keys);
+      if (pack.ok) cache.set(base + "|fast", pack);
+      return pack;
+    }
+    const fast = await doFast(prompt, keys);
+    const thought = await doThink(prompt, keys, MAHORA_TIERS.flatMap((id) => (fast.tiers && fast.tiers[id]) || []));
+    const merged = mergePacks(fast.ok ? fast : null, thought.ok ? thought : null);
+    if (!merged.ok) return thought.ok ? thought : fast;
+    cache.set(base + "|full", merged);
+    return merged;
+  })()
     .then((pack) => {
-      if (pack && pack.ok) cache.set(key, pack);
       inflight.delete(key);
       return pack;
     })
@@ -690,7 +1219,11 @@ async function scrapePrompt(prompt, force, geminiKey) {
 }
 
 if (typeof process !== "undefined" && process.argv && process.argv[1] && process.argv[1].endsWith("scrape.js")) {
-  scrapePrompt(process.argv.slice(2).join(" ") || "Name a country in Africa", false, process.env.GEMINI_API_KEY || "").then((pack) => {
+  scrapePrompt(process.argv.slice(2).join(" ") || "Name a country in Africa", false, {
+    gemini: process.env.GEMINI_API_KEY || "",
+    groq: process.env.GROQ_API_KEY || "",
+    mistral: process.env.MISTRAL_API_KEY || "",
+  }).then((pack) => {
     console.log(JSON.stringify({ ok: pack.ok, topic: pack.topic, source: pack.source, extra: pack.extra, warning: pack.warning, error: pack.error }, null, 2));
     if (!pack.tiers) return;
     for (const tier of MAHORA_TIERS) console.log(tier + ":", pack.tiers[tier].slice(0, 8).join(", "));

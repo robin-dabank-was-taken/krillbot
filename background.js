@@ -5,8 +5,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   chrome.storage.local
     .get("mahora")
     .then((stored) => {
-      const geminiKey = String((stored.mahora && stored.mahora.geminiKey) || "").trim();
-      return scrapePrompt(message.prompt, !!message.force, geminiKey);
+      const saved = stored.mahora || {};
+      return scrapePrompt(message.prompt, !!message.force, {
+        gemini: saved.geminiKey,
+        groq: saved.groqKey,
+        mistral: saved.mistralKey,
+      }, message.phase || "fast", message.avoid || []);
     })
     .then((pack) => sendResponse(pack))
     .catch((error) => sendResponse({ ok: false, error: String(error && error.message || error) }));
