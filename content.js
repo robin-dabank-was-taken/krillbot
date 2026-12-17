@@ -899,6 +899,89 @@ function answerFailed(answer) {
   return [...document.querySelectorAll(".pf-say")].some((node) => isWrongBubble(node) && norm(node.textContent) === key);
 }
 
+const SHORTCUTS = {
+  "united states": "US",
+  "the united states": "US",
+  "united states of america": "US",
+  "united kingdom": "UK",
+  "great britain": "UK",
+  "united arab emirates": "UAE",
+  "new zealand": "NZ",
+  "papua new guinea": "PNG",
+  "dominican republic": "DR",
+  "central african republic": "CAR",
+  "democratic republic of the congo": "DRC",
+  "european union": "EU",
+  "united nations": "UN",
+  "world health organization": "WHO",
+  "north atlantic treaty organization": "NATO",
+  "federal bureau of investigation": "FBI",
+  "central intelligence agency": "CIA",
+  "national aeronautics and space administration": "NASA",
+  "artificial intelligence": "AI",
+  "los angeles": "LA",
+  "san francisco": "SF",
+  "new york city": "NYC",
+  "washington dc": "DC",
+  "district of columbia": "DC",
+  "alabama": "AL",
+  "alaska": "AK",
+  "arizona": "AZ",
+  "arkansas": "AR",
+  "california": "CA",
+  "colorado": "CO",
+  "connecticut": "CT",
+  "delaware": "DE",
+  "florida": "FL",
+  "georgia": "GA",
+  "hawaii": "HI",
+  "idaho": "ID",
+  "illinois": "IL",
+  "indiana": "IN",
+  "iowa": "IA",
+  "kansas": "KS",
+  "kentucky": "KY",
+  "louisiana": "LA",
+  "maine": "ME",
+  "maryland": "MD",
+  "massachusetts": "MA",
+  "michigan": "MI",
+  "minnesota": "MN",
+  "mississippi": "MS",
+  "missouri": "MO",
+  "montana": "MT",
+  "nebraska": "NE",
+  "nevada": "NV",
+  "new hampshire": "NH",
+  "new jersey": "NJ",
+  "new mexico": "NM",
+  "new york": "NY",
+  "north carolina": "NC",
+  "north dakota": "ND",
+  "ohio": "OH",
+  "oklahoma": "OK",
+  "oregon": "OR",
+  "pennsylvania": "PA",
+  "rhode island": "RI",
+  "south carolina": "SC",
+  "south dakota": "SD",
+  "tennessee": "TN",
+  "texas": "TX",
+  "utah": "UT",
+  "vermont": "VT",
+  "virginia": "VA",
+  "washington": "WA",
+  "west virginia": "WV",
+  "wisconsin": "WI",
+  "wyoming": "WY",
+};
+
+function formToType(answer) {
+  const short = SHORTCUTS[norm(answer)];
+  if (!short || alreadySaid(short) || !fits(short, state.prompt)) return answer;
+  return short;
+}
+
 async function keepAnswers() {
   if (state.busy) return;
   if (state.mode === "shadows" && !blowUpOnMe() && !popHandsToMe()) return;
@@ -912,6 +995,7 @@ async function keepAnswers() {
   const human = () => state.mode !== "adapted" && !blowUpOnMe() && !popHandsToMe();
   let away = 0;
   let sentAnswer = "";
+  let sentFull = "";
   let sentAt = 0;
   let popSeen = false;
   let awaitClear = false;
@@ -959,12 +1043,13 @@ async function keepAnswers() {
       break;
     }
     const pick = list[0];
-    if (norm(bar) !== norm(pick.answer)) {
-      state.status = "Typing " + pick.answer;
+    const saying = formToType(pick.answer);
+    if (norm(bar) !== norm(saying)) {
+      state.status = "Typing " + saying;
       render();
       if (bar) await clearAnswer(token, human());
       if (token !== typingAbort || !answerInput()) continue;
-      const wrote = await writeAnswer(pick.answer, human(), token);
+      const wrote = await writeAnswer(saying, human(), token);
       if (wrote === "said" || wrote === "stopped") continue;
       if (wrote !== "ready") break;
     }
@@ -973,19 +1058,33 @@ async function keepAnswers() {
     if (handed && !popSeen) {
       popSeen = true;
       sentAnswer = "";
+      sentFull = "";
     }
     if (!handed) popSeen = false;
     const failed = sentAnswer && (answerFailed(sentAnswer) || (myTurn() && Date.now() - sentAt > (urgent ? 200 : 700)));
-    if (sentAnswer && !myTurn() && !handed) sentAnswer = "";
-    else if (failed) sentAnswer = "";
+    if (sentAnswer && !myTurn() && !handed) {
+      state.burned.add(norm(sentAnswer));
+      if (sentFull && norm(sentFull) !== norm(sentAnswer)) {
+        state.said.add(norm(sentFull));
+        state.burned.add(norm(sentFull));
+      }
+      sentAnswer = "";
+      sentFull = "";
+    } else if (failed) {
+      const shortcutFailed = sentFull && norm(sentFull) !== norm(sentAnswer);
+      state.burned.add(norm(sentAnswer));
+      sentAnswer = "";
+      sentFull = "";
+      if (shortcutFailed) continue;
+    }
     if (sentAnswer || (!myTurn() && !handed)) {
       const nextStatus = sentAnswer
         ? "Sent " + sentAnswer + "."
         : handed
-          ? "They popped. Sending " + pick.answer + "."
+          ? "They popped. Sending " + saying + "."
           : urgent && myTurn()
             ? "Puffer is blown up."
-            : "Holding " + pick.answer + ".";
+            : "Holding " + saying + ".";
       if (state.status !== nextStatus) {
         state.status = nextStatus;
         render();
@@ -993,23 +1092,24 @@ async function keepAnswers() {
       await sleep(urgent || handed ? 30 : 80);
       continue;
     }
-    const sending = handed ? "They popped. Sending " + pick.answer + "." : urgent ? "Puffer is blown up. Sending " + pick.answer + "." : "";
+    const sending = handed ? "They popped. Sending " + saying + "." : urgent ? "Puffer is blown up. Sending " + saying + "." : "";
     if (sending && state.status !== sending) {
       state.status = sending;
       render();
     }
-    const sent = await sendReady(pick.answer, token, human());
+    const sent = await sendReady(saying, token, human());
     if (sent === "said" || sent === "stopped") continue;
     if (sent !== "sent") {
       await sleep(80);
       continue;
     }
-    state.burned.add(norm(pick.answer));
-    sentAnswer = pick.answer;
+    if (norm(saying) === norm(pick.answer)) state.burned.add(norm(saying));
+    sentAnswer = saying;
+    sentFull = pick.answer;
     sentAt = Date.now();
     awaitClear = true;
     settleUntil = 0;
-    state.status = "Sent " + pick.answer + ".";
+    state.status = "Sent " + saying + ".";
     render();
   }
   state.busy = false;
