@@ -66,24 +66,57 @@ function norm(value) {
     .trim();
 }
 
+function ruleWords(fragment) {
+  return String(fragment || "")
+    .toLowerCase()
+    .replace(/[“”"'`]/g, "")
+    .replace(/[–—]/g, "-")
+    .split(/\s*(?:,|\bor\b|\band\b)\s*/g)
+    .map((word) => word.replace(/^[^a-z]+|[^a-z]+$/g, ""))
+    .filter((word) => word && word !== "letter" && word !== "word");
+}
+
+function rulePiece(word) {
+  if (word === "vowel" || word === "consonant") return { kind: word, value: word };
+  if (word.length === 1) return { kind: "letter", value: word };
+  return { kind: "fragment", value: word };
+}
+
 function constraintsOf(prompt) {
-  const text = String(prompt || "").toLowerCase();
-  const start = text.match(/(?:start(?:ing)?|begin(?:ning)?)\s+with(?:\s+the\s+letter)?\s+([a-z])/);
-  const end = text.match(/end(?:s|ing)?\s+with(?:\s+the\s+letter)?\s+([a-z])/);
+  const text = String(prompt || "").toLowerCase().replace(/[“”"'`]/g, "").replace(/[–—]/g, "-");
   const letters = text.match(/(\d+)\s*[- ]\s*letters?/);
+  const both = text.match(/start(?:s|ing)? and end(?:s|ing)? with (?:a |an )?(vowel|consonant)/);
+  const start = both ? null : text.match(/(?:start(?:s|ing)?|begin(?:s|ning)?)\s+with(?:\s+the\s+(?:letter|word))?\s+([^.(]+)/);
+  const end = both ? null : text.match(/end(?:s|ing)?\s+(?:with|in)(?:\s+(?:a|an|the))?(?:\s+(?:letter|word))?\s+([^.(]+)/);
+  const hold = text.match(/contain(?:s|ing)?(?:\s+the\s+(?:letter|word))?\s+([^.(]+)/);
   return {
-    start: start ? start[1] : "",
-    end: end ? end[1] : "",
+    starts: both ? [{ kind: both[1], value: both[1] }] : start ? ruleWords(start[1]).map(rulePiece) : [],
+    ends: both ? [{ kind: both[1], value: both[1] }] : end ? ruleWords(end[1]).map(rulePiece) : [],
+    holds: hold ? ruleWords(hold[1]).map(rulePiece) : [],
     letters: letters ? Number(letters[1]) : 0,
   };
+}
+
+function pieceFits(name, piece, where) {
+  const shown = norm(name);
+  const key = shown.replace(/ /g, "");
+  if (!key) return false;
+  const letter = where === "start" ? key[0] : key[key.length - 1];
+  if (piece.kind === "vowel") return "aeiou".includes(letter);
+  if (piece.kind === "consonant") return letter && !"aeiou".includes(letter);
+  if (piece.kind === "letter") return where === "hold" ? key.includes(piece.value) : letter === piece.value;
+  if (where === "hold") return key.includes(piece.value) && key.length > piece.value.length;
+  if (where === "start") return key.startsWith(piece.value);
+  return key.endsWith(piece.value) && key.length > piece.value.length;
 }
 
 function fits(answer, prompt) {
   const rules = constraintsOf(prompt);
   const key = norm(answer).replace(/ /g, "");
   if (!key) return false;
-  if (rules.start && !norm(answer).startsWith(rules.start)) return false;
-  if (rules.end && !key.endsWith(rules.end)) return false;
+  if (rules.starts.length && !rules.starts.some((piece) => pieceFits(answer, piece, "start"))) return false;
+  if (rules.ends.length && !rules.ends.some((piece) => pieceFits(answer, piece, "end"))) return false;
+  if (rules.holds.length && !rules.holds.some((piece) => pieceFits(answer, piece, "hold"))) return false;
   if (rules.letters && key.length !== rules.letters) return false;
   return answer.length <= 60;
 }
@@ -143,7 +176,7 @@ function dropSuggestions(key) {
   for (const tier of TIERS) {
     state.pack.tiers[tier.id] = (state.pack.tiers[tier.id] || []).filter((name) => norm(name) !== key);
   }
-  state.baseSig = "";
+  state.baseSig = state.ascSig = "";
 }
 
 function forgetLibrary(prompt, key) {
@@ -213,9 +246,13 @@ function alreadySaid(answer) {
   return state.said.has(norm(answer)) || state.burned.has(norm(answer));
 }
 
+function tierNames(id) {
+  const list = state.pack && state.pack.tiers && state.pack.tiers[id];
+  return Array.isArray(list) ? list : [];
+}
+
 function playable(tierId) {
-  const list = (state.pack && state.pack.tiers && state.pack.tiers[tierId]) || [];
-  return list.filter((answer) => !alreadySaid(answer) && fits(answer, state.prompt));
+  return tierNames(tierId).filter((answer) => !alreadySaid(answer) && fits(answer, state.prompt));
 }
 
 const BASE_LADDER = ["plankton", "schooler", "rare", "deepcut", "krillion"];
@@ -241,7 +278,7 @@ function scatterBase() {
 }
 
 function baseList() {
-  const stamp = state.prompt + "|" + BASE_LADDER.map((id) => ((state.pack && state.pack.tiers && state.pack.tiers[id]) || []).join("\u0001")).join("|");
+  const stamp = state.prompt + "|" + BASE_LADDER.map((id) => tierNames(id).join("\u0001")).join("|");
   if (state.baseSig !== stamp || !state.baseOrder) {
     state.baseSig = stamp;
     state.baseOrder = scatterBase();
@@ -251,6 +288,43 @@ function baseList() {
 
 function byLength(list) {
   return list.slice().sort((a, b) => a.length - b.length || a.localeCompare(b));
+}
+
+function mixAscendant() {
+  let pools = BASE_LADDER.map((id) => playable(id).map((answer) => ({ answer, tier: id }))).filter((pool) => pool.length);
+  for (const pool of pools) {
+    for (let index = pool.length - 1; index > 0; index -= 1) {
+      const swap = Math.floor(Math.random() * (index + 1));
+      const held = pool[index];
+      pool[index] = pool[swap];
+      pool[swap] = held;
+    }
+  }
+  if (pools.length > 2) {
+    for (let index = pools.length - 1; index > 0; index -= 1) {
+      const swap = Math.floor(Math.random() * (index + 1));
+      const held = pools[index];
+      pools[index] = pools[swap];
+      pools[swap] = held;
+    }
+    const keep = 2 + Math.floor(Math.random() * (pools.length - 1));
+    pools = pools.slice(0, keep);
+  }
+  const list = [];
+  while (pools.some((pool) => pool.length)) {
+    const live = pools.filter((pool) => pool.length);
+    list.push(live[Math.floor(Math.random() * live.length)].shift());
+  }
+  return list;
+}
+
+function ascendantList() {
+  const stamp = state.prompt + "|" + BASE_LADDER.map((id) => tierNames(id).join("\u0001")).join("|");
+  if (state.ascSig !== stamp || !state.ascOrder) {
+    state.ascSig = stamp;
+    state.ascOrder = mixAscendant();
+  }
+  return state.ascOrder.filter((item) => !alreadySaid(item.answer) && fits(item.answer, state.prompt));
 }
 
 function streamList() {
@@ -323,16 +397,79 @@ function blowUpOnMe() {
   return !!document.querySelector(".pf-puffer.furious") && !!document.querySelector(".pf-seat.me.hold");
 }
 
-function popHandsToMe() {
+// Seats sit on a ring. Turn order follows that ring, local player first.
+// Dead players stay on the ring with a grey struck-through name.
+function ringOrder(points) {
+  const mine = points.findIndex((point) => point.me);
+  if (mine < 0 || points.length < 2) return [];
+  const ranked = points.map((point, index) => ({ index, angle: point.angle, me: point.me }));
+  ranked.sort((a, b) => a.angle - b.angle || a.index - b.index);
+  const at = ranked.findIndex((point) => point.me);
+  return [...ranked.slice(at), ...ranked.slice(0, at)].map((point) => point.index);
+}
+
+// states[0] is this player, then the rest of the table in turn order.
+// A pop hands the turn here when everyone between the popped player and us is already dead.
+function handoffFrom(states) {
+  if (!states || states.length < 2) return false;
+  for (let step = 1; step < states.length; step += 1) {
+    const seat = states[states.length - step];
+    if (seat.popped) return true;
+    if (seat.dead && seat.wasAlive) return true;
+    if (seat.dead) continue;
+    return false;
+  }
+  return false;
+}
+
+let seatLife = new WeakMap();
+let popUntil = 0;
+
+function seatDead(seat) {
+  if (seat.classList.contains("out")) return true;
+  const name = seat.querySelector(".pf-name");
+  if (!name) return false;
+  const style = getComputedStyle(name);
+  const line = style.textDecorationLine || style.textDecoration || "";
+  return line.includes("line-through");
+}
+
+function turnSeats() {
   const seats = [...document.querySelectorAll(".pf-seat:not(.open)")].filter(
-    (seat) => !seat.classList.contains("waiting") && !seat.classList.contains("out")
+    (seat) => !seat.classList.contains("waiting")
   );
-  const me = seats.findIndex((seat) => seat.classList.contains("me"));
-  if (me < 0 || seats.length < 2) return false;
-  // Occupied seats are drawn in turn order, rotated so this player is first.
-  // The previous player is the last seat, in a 1v1 and in a full room.
-  const previous = seats[(me + seats.length - 1) % seats.length];
-  return previous.classList.contains("hit") || previous.classList.contains("recover");
+  if (seats.length < 2 || !seats.some((seat) => seat.classList.contains("me"))) return [];
+  const boxes = seats.map((seat) => {
+    const rect = seat.getBoundingClientRect();
+    return { seat, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  const cx = boxes.reduce((sum, box) => sum + box.x, 0) / boxes.length;
+  const cy = boxes.reduce((sum, box) => sum + box.y, 0) / boxes.length;
+  const points = boxes.map((box) => ({
+    angle: Math.atan2(box.y - cy, box.x - cx),
+    me: box.seat.classList.contains("me"),
+  }));
+  const order = ringOrder(points);
+  if (order.length !== seats.length) return [];
+  return order.map((index) => seats[index]);
+}
+
+function popHandsToMe() {
+  const blocked = !!document.querySelector(".pf-round-end") || !!document.querySelector(".pf-seat.hold:not(.me)");
+  const order = turnSeats();
+  const states = order.map((seat) => ({
+    popped: seat.classList.contains("hit") || seat.classList.contains("recover"),
+    dead: seatDead(seat),
+    wasAlive: seatLife.get(seat) === "alive",
+  }));
+  const handed = handoffFrom(states);
+  for (const seat of order) seatLife.set(seat, seatDead(seat) ? "dead" : "alive");
+  if (blocked) {
+    popUntil = 0;
+    return false;
+  }
+  if (handed) popUntil = Date.now() + 1800;
+  return handed || Date.now() < popUntil;
 }
 
 let turnCache = { at: 0, value: false };
@@ -363,20 +500,40 @@ function mistype(character) {
   return character === lower ? pick : pick.toUpperCase();
 }
 
-function keyGap(human, character, index, answer, tempo) {
-  if (!human) {
-    let gap = 18 + Math.random() * 24;
-    if (character === " ") gap += 12;
-    if (Math.random() < 0.08) gap += 20;
-    return gap;
+function typingPace() {
+  if (blowUpOnMe() || popHandsToMe()) return "urgent";
+  if (state.mode === "adapted") return "quick";
+  return "human";
+}
+
+function leadIn(pace, onTurn) {
+  if (pace === "urgent") return 40 + Math.random() * 70;
+  if (pace === "quick") return 80 + Math.random() * 120;
+  if (onTurn) return 120 + Math.random() * 180;
+  return 280 + Math.random() * 460;
+}
+
+function keyGap(pace, character, index, answer, roll) {
+  const tune = pace === "quick"
+    ? { base: 108, swing: 34, burst: 0.3, stall: 0.04, word: 48, floor: 64 }
+    : pace === "urgent"
+      ? { base: 86, swing: 24, burst: 0.18, stall: 0, word: 24, floor: 54 }
+      : { base: 172, swing: 64, burst: 0.34, stall: 0.1, word: 120, floor: 74 };
+  let gap = tune.base + (Math.random() - 0.5) * tune.swing;
+  if (roll.burst > 0) {
+    gap *= 0.56 + Math.random() * 0.16;
+    roll.burst -= 1;
+  } else if (Math.random() < tune.burst) {
+    roll.burst = 1 + Math.floor(Math.random() * 3);
+    gap *= 0.64 + Math.random() * 0.12;
   }
-  let gap = (52 + Math.random() * 70) * tempo;
-  if (character === " ") gap += 40 + Math.random() * 80;
-  else if (index > 0 && answer[index - 1] === " ") gap += 18 + Math.random() * 36;
-  if (index > 0 && answer[index - 1].toLowerCase() === character.toLowerCase()) gap *= 0.6;
-  if (Math.random() < 0.1) gap += 70 + Math.random() * 150;
-  if (index > 16) gap *= 0.78;
-  return gap;
+  const prev = index > 0 ? answer[index - 1] : "";
+  if (character === " ") gap += tune.word * (0.5 + Math.random() * 0.9);
+  else if (prev === " ") gap += tune.word * (0.35 + Math.random() * 0.6);
+  if (prev && prev.toLowerCase() === character.toLowerCase()) gap *= 0.74;
+  if (tune.stall && Math.random() < tune.stall) gap += 240 + Math.random() * 420;
+  gap += 4 + Math.random() * 17;
+  return Math.max(tune.floor, gap);
 }
 
 function answerList() {
@@ -387,6 +544,7 @@ function answerList() {
     return playable(state.tier).map((answer) => ({ answer, tier: state.tier }));
   }
   if (state.mode === "adapted") return streamList();
+  if (state.mode === "ascendant") return ascendantList();
   return baseList();
 }
 
@@ -414,18 +572,24 @@ async function writeAnswer(answer, human, token) {
   };
   input.focus();
   state.typing = "";
-  const tempo = 0.82 + Math.random() * 0.36;
-  const rushed = () => !human || myTurn() || blowUpOnMe() || popHandsToMe();
-  const pauseUntil = Date.now() + (rushed() ? 28 + Math.random() * 55 : 180 + Math.random() * 460);
+  const roll = { burst: 0 };
+  let pace = typingPace();
+  let pauseUntil = Date.now() + leadIn(pace, myTurn());
   while (Date.now() < pauseUntil) {
-    if (myTurn() || blowUpOnMe() || popHandsToMe()) break;
+    const nextPace = typingPace();
+    if (nextPace === "urgent") {
+      pace = "urgent";
+      pauseUntil = Math.min(pauseUntil, Date.now() + leadIn("urgent", true));
+    } else if (myTurn() && pauseUntil - Date.now() > 240) {
+      pauseUntil = Date.now() + leadIn(pace, true);
+    }
     const stopped = await halt();
     if (stopped) return stopped;
     await sleep(30);
   }
   const letters = [...answer];
   let slipAt = -1;
-  if (human && letters.length >= 5 && Math.random() < 0.32) {
+  if (human && letters.length >= 5 && Math.random() < 0.28) {
     const spots = [];
     for (let i = 1; i < letters.length - 1; i += 1) if (/[a-z]/i.test(letters[i])) spots.push(i);
     if (spots.length) slipAt = spots[Math.floor(Math.random() * spots.length)];
@@ -435,19 +599,20 @@ async function writeAnswer(answer, human, token) {
     const stopped = await halt();
     if (stopped) return stopped;
     const character = letters[index];
-    if (index === slipAt && !rushed()) {
+    pace = typingPace();
+    if (index === slipAt && pace === "human") {
       const wrong = mistype(character);
       if (wrong) {
         built += wrong;
         state.typing = built;
         paint(built, wrong, false);
-        await sleep(30 + Math.random() * 50);
+        await sleep(80 + Math.random() * 90);
         const slipped = await halt();
         if (slipped) return slipped;
         built = built.slice(0, -1);
         state.typing = built;
         paint(built, "", true);
-        await sleep(40 + Math.random() * 60);
+        await sleep(50 + Math.random() * 70);
       }
     }
     const again = await halt();
@@ -455,9 +620,10 @@ async function writeAnswer(answer, human, token) {
     built += character;
     state.typing = built;
     paint(built, character, false);
-    await sleep(keyGap(!rushed(), character, index, answer, tempo));
+    await sleep(keyGap(pace, character, index, answer, roll));
   }
-  await sleep(rushed() ? 16 + Math.random() * 24 : 70 + Math.random() * 140);
+  pace = typingPace();
+  await sleep(pace === "urgent" ? 30 + Math.random() * 40 : pace === "quick" ? 60 + Math.random() * 80 : 100 + Math.random() * 170);
   const stop = await halt();
   if (stop) return stop;
   state.typing = "";
@@ -504,7 +670,7 @@ async function clearAnswer(token, human) {
     current = current.slice(0, -1);
     setter.call(input, current);
     input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
-    await sleep(human ? 24 + Math.random() * 28 : 6 + Math.random() * 6);
+    await sleep(human ? 34 + Math.random() * 32 : 16 + Math.random() * 18);
   }
 }
 
@@ -530,6 +696,8 @@ async function keepAnswers() {
   let sentAnswer = "";
   let sentAt = 0;
   let popSeen = false;
+  let awaitClear = false;
+  let settleUntil = 0;
   while (token === typingAbort && !(state.mode === "adapted" && holdAuto)) {
     if (state.mode === "shadows" && !blowUpOnMe() && !popHandsToMe()) break;
     const input = answerInput();
@@ -542,6 +710,20 @@ async function keepAnswers() {
     away = 0;
     noteSaid();
     const bar = input.value.trim();
+    if (awaitClear && sentAnswer && norm(bar) === norm(sentAnswer) && Date.now() - sentAt < 1000) {
+      await sleep(40);
+      continue;
+    }
+    if (awaitClear) {
+      awaitClear = false;
+      const pace = typingPace();
+      const beat = pace === "urgent" ? 40 + Math.random() * 50 : pace === "quick" ? 100 + Math.random() * 80 : 180 + Math.random() * 200;
+      settleUntil = Date.now() + beat;
+    }
+    if (settleUntil > Date.now()) {
+      await sleep(Math.min(45, settleUntil - Date.now()));
+      continue;
+    }
     if (bar && state.said.has(norm(bar)) && norm(bar) !== norm(sentAnswer)) {
       state.status = "Someone said " + bar + ".";
       render();
@@ -603,6 +785,8 @@ async function keepAnswers() {
     state.burned.add(norm(pick.answer));
     sentAnswer = pick.answer;
     sentAt = Date.now();
+    awaitClear = true;
+    settleUntil = 0;
     state.status = "Sent " + pick.answer + ".";
     render();
   }
@@ -699,7 +883,7 @@ function harvestOthers() {
     for (const tier of TIERS) {
       state.pack.tiers[tier.id] = state.pack.tiers[tier.id].filter((name) => !state.said.has(norm(name)) && !state.wrong.has(norm(name)));
     }
-    state.baseSig = "";
+    state.baseSig = state.ascSig = "";
   }
   return true;
 }
@@ -728,6 +912,8 @@ function css() {
     .modes { border-bottom: 1px solid #2a261c; flex: none; }
     .bar { flex-direction: row; }
     .bar button.choice { flex: 1; text-align: center; font-size: 11px; white-space: nowrap; padding: 4px 2px; }
+    .ascendant-row { padding-top: 0; }
+    .ascendant-row button.choice { flex: none; width: 100%; }
     button.choice, button.tier, button.answer, button.go, button.more {
       text-align: left; border: 1px solid #2c3344; background: #161b26; color: #e7e1d6;
       border-radius: 4px; padding: 4px 6px; cursor: pointer; font: inherit;
@@ -870,6 +1056,18 @@ function render() {
   }
   strip.appendChild(modes);
 
+  const ascendant = document.createElement("div");
+  ascendant.className = "modes bar ascendant-row";
+  const ascendantButton = button("choice" + (state.mode === "ascendant" ? " on" : ""), "Ascendant");
+  ascendantButton.title = "Ascendant. Plays like a normal player: a random mix of tiers, each with an equal chance. Sends while the puffer faces you.";
+  ascendantButton.addEventListener("click", () => {
+    state.mode = "ascendant";
+    save();
+    render();
+  });
+  ascendant.appendChild(ascendantButton);
+  strip.appendChild(ascendant);
+
   const afters = document.createElement("div");
   afters.className = "modes bar";
   afters.setAttribute("aria-label", "Next game");
@@ -988,14 +1186,19 @@ function render() {
     });
     list.appendChild(go);
     scroll.appendChild(list);
+  } else if (state.mode === "ascendant") {
+    showComing(ascendantList().slice(0, 6), "No answers left in this category.");
   } else {
+    showComing(state.pack ? baseList().slice(0, 6) : [], "No answers left in this category.");
+  }
+
+  function showComing(upcoming, emptyText) {
     const list = document.createElement("div");
     list.className = "list";
-    const upcoming = state.pack ? baseList().slice(0, 6) : [];
     if (!upcoming.length) {
       const empty = document.createElement("p");
       empty.className = "meta";
-      empty.textContent = "No answers left in this category.";
+      empty.textContent = emptyText;
       list.appendChild(empty);
     }
     upcoming.forEach((item, index) => {
@@ -1136,7 +1339,10 @@ function refreshScrape() {
 }
 
 function highCount(pack) {
-  return ["rare", "deepcut", "krillion"].reduce((sum, id) => sum + ((pack && pack.tiers && pack.tiers[id]) || []).length, 0);
+  return ["rare", "deepcut", "krillion"].reduce((sum, id) => {
+    const list = pack && pack.tiers && pack.tiers[id];
+    return sum + (Array.isArray(list) ? list.length : 0);
+  }, 0);
 }
 
 function mergeShown(base, extra) {
@@ -1172,29 +1378,39 @@ async function askExtension(message) {
 
 let scrapeToken = 0;
 async function scrape(prompt, force) {
-  if (!prompt) return;
-  if (!force && state.loading === prompt) return;
-  if (!force && state.scrapeFor === prompt && state.pack?.ok && !state.pack.partial && highCount(state.pack) >= 6) return;
-  state.loading = prompt;
-  state.scrapeFor = prompt;
-  if (norm(state.prompt) !== norm(prompt)) {
-    state.said = new Set();
-    state.wrong = new Set();
+  try {
+    if (!prompt) return;
+    if (!force && state.loading === prompt) return;
+    if (!force && state.scrapeFor === prompt && state.pack?.ok && !state.pack.partial && highCount(state.pack) >= 6) return;
+    state.loading = prompt;
+    state.scrapeFor = prompt;
+    if (norm(state.prompt) !== norm(prompt)) {
+      state.said = new Set();
+      state.wrong = new Set();
+    }
+    state.prompt = prompt;
+    state.page = 0;
+    state.burned = new Set();
+    state.baseSig = state.ascSig = "";
+    const token = ++scrapeToken;
+    if (state.local === "ollama" || state.local === "strata") {
+      await scrapeModel(prompt, token, force);
+      return;
+    }
+    await scrapeWaves(prompt, token, force);
+  } catch (error) {
+    state.loading = "";
+    state.pack = { ok: false, error: "The lookup failed. Hit refresh." };
+    state.status = state.pack.error;
+    render();
   }
-  state.prompt = prompt;
-  state.page = 0;
-  state.burned = new Set();
-  state.baseSig = "";
-  const token = ++scrapeToken;
-  if (state.local === "ollama" || state.local === "strata") {
-    await scrapeModel(prompt, token, force);
-    return;
-  }
-  await scrapeWaves(prompt, token, force);
 }
 
 function packCount(pack) {
-  return TIERS.reduce((sum, tier) => sum + ((pack && pack.tiers && pack.tiers[tier.id]) || []).length, 0);
+  return TIERS.reduce((sum, tier) => {
+    const list = pack && pack.tiers && pack.tiers[tier.id];
+    return sum + (Array.isArray(list) ? list.length : 0);
+  }, 0);
 }
 
 function freshPrompt(token, prompt) {
@@ -1258,7 +1474,7 @@ async function scrapeWaves(prompt, token, force) {
     if (saved?.ok && packCount(saved) > 0) {
       state.loading = "";
       state.pack = saved;
-      state.baseSig = "";
+      state.baseSig = state.ascSig = "";
       state.status = "From " + (saved.source || "a saved model") + ".";
       render();
       return;
@@ -1271,7 +1487,7 @@ async function scrapeWaves(prompt, token, force) {
   state.loading = "";
   if (free?.ok && packCount(free) > 0) {
     state.pack = free;
-    state.baseSig = "";
+    state.baseSig = state.ascSig = "";
     state.status = "From an open model.";
   } else {
     state.pack = free || { ok: false, error: "No answers found." };
@@ -1351,7 +1567,7 @@ function tick() {
   }
   const heard = harvestOthers();
   if (heard && !state.busy && state.open) {
-    state.baseSig = "";
+    state.baseSig = state.ascSig = "";
     const typingKey = shadow?.activeElement && shadow.activeElement.tagName === "INPUT";
     if (!typingKey) render();
   }

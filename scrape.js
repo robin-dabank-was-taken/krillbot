@@ -50,7 +50,10 @@ function topicOf(prompt) {
   return String(prompt || "")
     .replace(/^(?:name|list|give me|give|think of)\s+/i, "")
     .replace(/^(?:a|an|some|something|the|me)\s+/i, "")
-    .replace(/\b(?:start(?:ing)?|begin(?:ning)?|end(?:s|ing)?)\s+with(?:\s+the\s+letter)?\s+[a-z]\b/gi, " ")
+    .replace(/\b(?:whose name|that)\s+(?=(?:start|begin|end))/gi, " ")
+    .replace(/\b(?:start(?:s|ing)?|begin(?:s|ning)?)\s+with\b[^.(]*/gi, " ")
+    .replace(/\bend(?:s|ing)?\s+(?:with|in)\b[^.(]*/gi, " ")
+    .replace(/\bcontain(?:s|ing)?\b[^.(]*/gi, " ")
     .replace(/\b\d+\s*[- ]\s*letters?\b/gi, " ")
     .replace(/[?.!]+$/g, "")
     .replace(/\s+/g, " ")
@@ -400,12 +403,15 @@ function assignTiers(names, counts, explicit) {
 }
 
 function aiText(raw) {
-  const text = String(raw || "").trim();
+  const text = String(raw || "").trim().slice(0, 20000);
   try {
     const data = JSON.parse(text);
     const message = data.choices && data.choices[0] && data.choices[0].message;
-    const content = (message && (message.content || message.reasoning)) || data.output_text || data.text || "";
-    if (content) return String(content);
+    let content = message && message.content;
+    if (Array.isArray(content)) content = content.map((part) => (part && (part.text || part.content)) || "").join("");
+    if (!content && message && message.reasoning) content = message.reasoning;
+    content = content || data.output_text || data.text || "";
+    if (content) return String(content).slice(0, 20000);
   } catch {
     /* The text endpoint returns the answer itself. */
   }
@@ -437,21 +443,31 @@ function parseAiTiers(raw) {
     deepcut: "deepcut",
     krillion: "krillion",
   };
-  for (const [label, id] of Object.entries(keys)) {
-    const list = Array.isArray(data[label]) ? data[label] : [];
+  const take = (id, list) => {
+    if (!Array.isArray(list)) return;
     for (const item of list) {
-      const name = goodName(item);
+      const name = goodName(typeof item === "string" ? item : item && (item.answer || item.name));
       const key = norm(name);
-      if (!name || seen.has(key)) continue;
+      if (!name || seen.has(key) || tiers[id].length >= 3) continue;
       seen.add(key);
       tiers[id].push(name);
     }
-  }
+  };
+  const absorb = (node) => {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return;
+    for (const [label, child] of Object.entries(node)) {
+      const id = keys[String(label || "").toLowerCase()];
+      if (id) take(id, child);
+      else if (child && typeof child === "object") absorb(child);
+    }
+  };
+  absorb(data);
   return tiers;
 }
 
 function tierCount(tiers) {
-  return MAHORA_TIERS.reduce((sum, id) => sum + tiers[id].length, 0);
+  if (!tiers) return 0;
+  return MAHORA_TIERS.reduce((sum, id) => sum + (Array.isArray(tiers[id]) ? tiers[id].length : 0), 0);
 }
 
 function relevantSnippet(text, topic) {
@@ -463,7 +479,7 @@ function relevantSnippet(text, topic) {
 
 function aiQuestion(prompt, topic, notes) {
   return [
-    "JSON only. Keys obvious, familiar, uncommon, specialist, obscure. Five real unique answers each.",
+    "JSON only. Keys obvious, familiar, uncommon, specialist, obscure. Three real unique answers each, about 15 in total.",
     "obvious = what almost everyone says first. familiar = still well known.",
     "uncommon = real but uncommon. specialist = specialist knowledge.",
     "obscure = real and very obscure. Never put a famous answer in obscure. No placeholders.",
@@ -687,7 +703,7 @@ async function askKeyless(prompt, topic, notes) {
 
 function fastQuestion(prompt, topic) {
   return [
-    "JSON only. Keys obvious, familiar. Four short real answers each. No explanation.",
+    "JSON only. Keys obvious, familiar. Three short real answers each. No explanation.",
     "obvious = what almost everyone says first. familiar = still well known.",
     "Every answer must be a valid response to the prompt. Do not copy the key names.",
     "Category: " + topic + ". Prompt: " + prompt + ".",
@@ -697,7 +713,7 @@ function fastQuestion(prompt, topic) {
 function thinkQuestion(prompt, topic, avoid) {
   const skip = (avoid || []).filter(Boolean).slice(0, 24).join(", ");
   return [
-    "JSON only. Keys uncommon, specialist, obscure. Four real unique answers each. No explanation.",
+    "JSON only. Keys uncommon, specialist, obscure. Three real unique answers each. No explanation.",
     "uncommon = uncommon. specialist = specialist knowledge. obscure = real and very obscure.",
     "Never use a famous answer. No placeholders. Every answer must fit the prompt.",
     skip ? "Do not repeat: " + skip + "." : "",
@@ -750,22 +766,36 @@ async function completeFree(target, question, timeoutMs) {
 function freeTargets(kind) {
   if (kind === "fast") {
     return [
-      { ...LLM7, model: "fast", temperature: 0.2, maxTokens: 240 },
       { ...SOLAR, temperature: 0.2, maxTokens: 240 },
+      { ...LLM7, model: "fast", temperature: 0.2, maxTokens: 240 },
       { ...OVH, temperature: 0.2, maxTokens: 240 },
     ];
   }
   return [
-    { ...OVH, temperature: 0.4, maxTokens: 500 },
-    { ...KILO, temperature: 0.4, maxTokens: 500 },
-    { ...LLM7, model: "default", temperature: 0.4, maxTokens: 500 },
+    { ...SOLAR, temperature: 0.2, maxTokens: 500 },
+    { ...KILO, temperature: 0.2, maxTokens: 500 },
+    { ...LLM7, model: "default", temperature: 0.2, maxTokens: 500 },
+    { ...OVH, temperature: 0.2, maxTokens: 500 },
   ];
 }
 
-async function askOneFree(kind, question, timeoutMs) {
-  const target = freeTargets(kind).find((item) => hostDelay(item.url) === 0);
-  if (!target) return { status: 429, ok: false, limited: true, tiers: emptyTiers(), skipped: true };
-  return completeFree(target, question, timeoutMs);
+async function askOneFree(kind, question, timeoutMs, accept) {
+  let limited = false;
+  for (const target of freeTargets(kind)) {
+    if (hostDelay(target.url) > 8000) {
+      limited = true;
+      continue;
+    }
+    let result;
+    try {
+      result = await completeFree(target, question, timeoutMs);
+    } catch {
+      continue;
+    }
+    if (result && result.ok && tierCount(result.tiers) > 0 && (!accept || accept(result.tiers))) return result;
+    if (result && (result.limited || result.skipped)) limited = true;
+  }
+  return { status: limited ? 429 : 0, ok: false, limited, tiers: emptyTiers(), skipped: limited };
 }
 
 const STRATA = "http://127.0.0.1:8080";
@@ -1209,15 +1239,98 @@ function keysOf(value) {
   return { gemini: String(value || "").trim(), groq: "", mistral: "", openai: "", local: "waves", engine: "" };
 }
 
+function ruleWords(fragment) {
+  return String(fragment || "")
+    .toLowerCase()
+    .replace(/[“”"'`]/g, "")
+    .replace(/[–—]/g, "-")
+    .split(/\s*(?:,|\bor\b|\band\b)\s*/g)
+    .map((word) => word.replace(/^[^a-z]+|[^a-z]+$/g, ""))
+    .filter((word) => word && word !== "letter" && word !== "word");
+}
+
+function rulePiece(word) {
+  if (word === "vowel" || word === "consonant") return { kind: word, value: word };
+  if (word.length === 1) return { kind: "letter", value: word };
+  return { kind: "fragment", value: word };
+}
+
+function promptRule(text) {
+  const raw = String(text || "").toLowerCase().replace(/[“”"'`]/g, "").replace(/[–—]/g, "-");
+  const both = raw.match(/start(?:s|ing)? and end(?:s|ing)? with (?:a |an )?(vowel|consonant)/);
+  if (both) return { starts: [{ kind: both[1], value: both[1] }], ends: [{ kind: both[1], value: both[1] }], holds: [] };
+  const start = raw.match(/(?:start(?:s|ing)?|begin(?:s|ning)?)\s+with(?:\s+the\s+(?:letter|word))?\s+([^.(]+)/);
+  const end = raw.match(/end(?:s|ing)?\s+(?:with|in)(?:\s+(?:a|an|the))?(?:\s+(?:letter|word))?\s+([^.(]+)/);
+  const hold = raw.match(/contain(?:s|ing)?(?:\s+the\s+(?:letter|word))?\s+([^.(]+)/);
+  return {
+    starts: start ? ruleWords(start[1]).map(rulePiece) : [],
+    ends: end ? ruleWords(end[1]).map(rulePiece) : [],
+    holds: hold ? ruleWords(hold[1]).map(rulePiece) : [],
+  };
+}
+
+function pieceFits(name, piece, where) {
+  const shown = norm(name);
+  const key = shown.replace(/ /g, "");
+  if (!key) return false;
+  const letter = where === "start" ? key[0] : key[key.length - 1];
+  if (piece.kind === "vowel") return "aeiou".includes(letter);
+  if (piece.kind === "consonant") return letter && !"aeiou".includes(letter);
+  if (piece.kind === "letter") return where === "hold" ? key.includes(piece.value) : letter === piece.value;
+  if (where === "hold") return key.includes(piece.value) && key.length > piece.value.length;
+  if (where === "start") return key.startsWith(piece.value);
+  return key.endsWith(piece.value) && key.length > piece.value.length;
+}
+
+function fitsRule(name, rule) {
+  if (!rule || (!rule.starts.length && !rule.ends.length && !rule.holds.length)) return true;
+  if (rule.starts.length && !rule.starts.some((piece) => pieceFits(name, piece, "start"))) return false;
+  if (rule.ends.length && !rule.ends.some((piece) => pieceFits(name, piece, "end"))) return false;
+  if (rule.holds.length && !rule.holds.some((piece) => pieceFits(name, piece, "hold"))) return false;
+  return true;
+}
+
+function constrainTiers(prompt, tiers) {
+  const rule = promptRule(prompt);
+  if (!rule.starts.length && !rule.ends.length && !rule.holds.length) return tiers || emptyTiers();
+  const next = emptyTiers();
+  const seen = new Set();
+  for (const id of MAHORA_TIERS) {
+    const list = tiers && tiers[id];
+    for (const name of Array.isArray(list) ? list : []) {
+      if (!fitsRule(name, rule)) continue;
+      keepSheetName(next[id], seen, name);
+    }
+  }
+  return next;
+}
+
+function ruleLine(rule) {
+  const text = (pieces, side) => pieces.map((piece) => {
+    if (piece.kind === "letter") return "the letter " + piece.value.toUpperCase();
+    if (piece.kind === "fragment") return '"' + piece.value + '"';
+    return "a " + piece.kind;
+  }).join(" or ");
+  return [
+    rule.starts.length ? "Every answer must start with " + text(rule.starts) + "." : "",
+    rule.ends.length ? "Every answer must end with " + text(rule.ends) + "." : "",
+    rule.holds.length ? "Every answer must contain " + text(rule.holds) + "." : "",
+  ].filter(Boolean);
+}
+
 function modelQuestion(prompt, topic) {
   return [
-    "JSON only. Keys obvious, familiar, uncommon, specialist, obscure. Four real unique answers each. No explanation.",
+    "JSON only. Keys obvious, familiar, uncommon, specialist, obscure. Three real unique answers each, about 15 in total. No explanation.",
     "obvious = what almost everyone says first. familiar = still well known.",
     "uncommon = real but uncommon. specialist = specialist knowledge.",
     "obscure = real and very obscure. Never put a famous answer in obscure.",
     "Every answer must be a valid response to the prompt. Do not copy the key names.",
+    ...ruleLine(promptRule(prompt)),
+    "If a name in the prompt is misspelled, answer for the real person or thing.",
     "Category: " + topic + ". Prompt: " + prompt + ".",
-  ].join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 async function askQuick(prompt, topic, keys) {
@@ -1657,21 +1770,25 @@ async function doPrivate(prompt, keys) {
   const topic = topicOf(prompt);
   if (!topic) return { ok: false, error: "No category on screen." };
   const question = modelQuestion(prompt, topic);
-  const ready = (result) => result && result.sent && tierCount(result.tiers || emptyTiers()) > 0;
+  const ready = (result) => {
+    if (!result || !result.sent) return null;
+    return tierCount(constrainTiers(prompt, result.tiers)) > 0 ? constrainTiers(prompt, result.tiers) : null;
+  };
   if (keys.gemini) {
     const gemini = await askGeminiOnce(keys.gemini, question);
-    if (ready(gemini)) return { ok: true, topic, source: "Gemini", partial: false, extra: topic + " krillion", tiers: gemini.tiers };
+    const picked = ready(gemini);
+    if (picked) return { ok: true, topic, source: "Gemini", partial: false, extra: topic + " krillion", tiers: picked };
   }
   const saved = await askSaved(keys, question, "all");
-  if (ready(saved)) return { ok: true, topic, source: saved.source || "Saved key", partial: false, extra: topic + " krillion", tiers: saved.tiers };
+  const savedTiers = ready(saved);
+  if (savedTiers) return { ok: true, topic, source: saved.source || "Saved key", partial: false, extra: topic + " krillion", tiers: savedTiers };
   if (keys.engine) {
     try {
       const local = await askLocal(keys.engine, "ai", question);
-      if (local && local.sent && tierCount(local.tiers) > 0) {
-        return { ok: true, topic, source: local.source, partial: false, extra: topic + " krillion", tiers: local.tiers };
-      }
-    } catch (error) {
-      return { ok: false, topic, error: error.message || "The model did not answer.", tiers: emptyTiers() };
+      const picked = local && local.sent ? ready(local) : null;
+      if (picked) return { ok: true, topic, source: local.source, partial: false, extra: topic + " krillion", tiers: picked };
+    } catch {
+      /* A saved model can fail. The open model is next. */
     }
   }
   return { ok: false, topic, error: "No saved model answered.", tiers: emptyTiers() };
@@ -1680,11 +1797,11 @@ async function doPrivate(prompt, keys) {
 async function doFree(prompt) {
   const topic = topicOf(prompt);
   if (!topic) return { ok: false, error: "No category on screen." };
-  const result = await askOneFree("think", modelQuestion(prompt, topic), 8000);
+  const result = await askOneFree("think", modelQuestion(prompt, topic), 12000, (tiers) => tierCount(constrainTiers(prompt, tiers)) > 0);
   if (!result.ok || tierCount(result.tiers) < 1) {
     return { ok: false, topic, error: result.limited ? "Open models are cooling down." : "No open model answered.", tiers: emptyTiers() };
   }
-  return { ok: true, topic, source: "Open model", partial: false, extra: topic + " krillion", tiers: result.tiers };
+  return { ok: true, topic, source: "Open model", partial: false, extra: topic + " krillion", tiers: constrainTiers(prompt, result.tiers) };
 }
 
 async function doModel(prompt, keys) {
