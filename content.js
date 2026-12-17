@@ -176,7 +176,6 @@ function dropSuggestions(key) {
   for (const tier of TIERS) {
     state.pack.tiers[tier.id] = (state.pack.tiers[tier.id] || []).filter((name) => norm(name) !== key);
   }
-  state.baseSig = state.ascSig = "";
 }
 
 function forgetLibrary(prompt, key) {
@@ -207,12 +206,12 @@ function wipeInput(key) {
 }
 
 function noteSaid() {
-  const own = norm(answerInput()?.value || "");
   let changed = false;
   document.querySelectorAll(".pf-say").forEach((node) => {
     const text = node.textContent.replace(/\s+/g, " ").trim();
     const key = norm(text);
     if (!key) return;
+    if (node.classList.contains("caret")) return;
     if (isWrongBubble(node)) {
       if (state.wrong.has(key)) return;
       state.wrong.add(key);
@@ -223,8 +222,6 @@ function noteSaid() {
       changed = true;
       return;
     }
-    if (node.classList.contains("caret") && own && key === own) return;
-    if (node.classList.contains("caret") && !tierInPack(key)) return;
     if (state.wrong.has(key) || state.said.has(key)) return;
     const heard = (node.style.getPropertyValue("--cc") || "").match(/--tier-([a-z]+)/i);
     if (heard && heard[1].toLowerCase() === "tooclever") {
@@ -277,13 +274,19 @@ function scatterBase() {
   return list;
 }
 
-function baseList() {
-  const stamp = state.prompt + "|" + BASE_LADDER.map((id) => tierNames(id).join("\u0001")).join("|");
-  if (state.baseSig !== stamp || !state.baseOrder) {
-    state.baseSig = stamp;
-    state.baseOrder = scatterBase();
+function lockedOrder(promptKey, orderKey, mix) {
+  if (state[promptKey] !== state.prompt || !state[orderKey]) {
+    state[promptKey] = state.prompt;
+    state[orderKey] = [];
   }
-  return state.baseOrder.filter((item) => !alreadySaid(item.answer) && fits(item.answer, state.prompt));
+  if (!state[orderKey].length && state.pack?.ok && BASE_LADDER.some((id) => playable(id).length)) {
+    state[orderKey] = mix();
+  }
+  return state[orderKey].filter((item) => !alreadySaid(item.answer) && fits(item.answer, state.prompt));
+}
+
+function baseList() {
+  return lockedOrder("basePrompt", "baseOrder", scatterBase);
 }
 
 function byLength(list) {
@@ -319,12 +322,7 @@ function mixAscendant() {
 }
 
 function ascendantList() {
-  const stamp = state.prompt + "|" + BASE_LADDER.map((id) => tierNames(id).join("\u0001")).join("|");
-  if (state.ascSig !== stamp || !state.ascOrder) {
-    state.ascSig = stamp;
-    state.ascOrder = mixAscendant();
-  }
-  return state.ascOrder.filter((item) => !alreadySaid(item.answer) && fits(item.answer, state.prompt));
+  return lockedOrder("ascPrompt", "ascOrder", mixAscendant);
 }
 
 function streamList() {
@@ -883,7 +881,6 @@ function harvestOthers() {
     for (const tier of TIERS) {
       state.pack.tiers[tier.id] = state.pack.tiers[tier.id].filter((name) => !state.said.has(norm(name)) && !state.wrong.has(norm(name)));
     }
-    state.baseSig = state.ascSig = "";
   }
   return true;
 }
@@ -1387,11 +1384,11 @@ async function scrape(prompt, force) {
     if (norm(state.prompt) !== norm(prompt)) {
       state.said = new Set();
       state.wrong = new Set();
+      state.burned = new Set();
+      state.baseOrder = state.ascOrder = null;
     }
     state.prompt = prompt;
     state.page = 0;
-    state.burned = new Set();
-    state.baseSig = state.ascSig = "";
     const token = ++scrapeToken;
     if (state.local === "ollama" || state.local === "strata") {
       await scrapeModel(prompt, token, force);
@@ -1474,7 +1471,6 @@ async function scrapeWaves(prompt, token, force) {
     if (saved?.ok && packCount(saved) > 0) {
       state.loading = "";
       state.pack = saved;
-      state.baseSig = state.ascSig = "";
       state.status = "From " + (saved.source || "a saved model") + ".";
       render();
       return;
@@ -1487,7 +1483,6 @@ async function scrapeWaves(prompt, token, force) {
   state.loading = "";
   if (free?.ok && packCount(free) > 0) {
     state.pack = free;
-    state.baseSig = state.ascSig = "";
     state.status = "From an open model.";
   } else {
     state.pack = free || { ok: false, error: "No answers found." };
@@ -1567,7 +1562,6 @@ function tick() {
   }
   const heard = harvestOthers();
   if (heard && !state.busy && state.open) {
-    state.baseSig = state.ascSig = "";
     const typingKey = shadow?.activeElement && shadow.activeElement.tagName === "INPUT";
     if (!typingKey) render();
   }
