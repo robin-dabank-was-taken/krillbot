@@ -163,7 +163,18 @@ function usedNow() {
 
 function available(tierId) {
   const list = (state.pack && state.pack.tiers && state.pack.tiers[tierId]) || [];
-  return list.filter((answer) => !alreadySaid(answer) && fits(answer, state.prompt));
+  const names = list.filter((answer) => !alreadySaid(answer) && fits(answer, state.prompt));
+  if (state.shadowPrompt !== state.prompt || !state.shadowOrder) {
+    state.shadowPrompt = state.prompt;
+    state.shadowOrder = {};
+  }
+  if (!state.shadowOrder[tierId]) state.shadowOrder[tierId] = acrossAlphabet(names);
+  const locked = state.shadowOrder[tierId].filter((answer) => names.some((name) => sameAnswer(name, answer)));
+  for (const name of names) {
+    if (!locked.some((answer) => sameAnswer(answer, name))) locked.push(name);
+  }
+  state.shadowOrder[tierId] = locked;
+  return locked;
 }
 
 function isWrongBubble(node) {
@@ -297,7 +308,7 @@ const BASE_LADDER = ["plankton", "schooler", "rare", "deepcut", "krillion"];
 const ASCENDANT_WEIGHT = { plankton: 30, schooler: 30, rare: 20, deepcut: 15, krillion: 5 };
 
 function scatterBase() {
-  const pools = BASE_LADDER.map((id) => playable(id).map((answer) => ({ answer, tier: id })));
+  const pools = BASE_LADDER.map((id) => acrossAlphabet(playable(id)).map((answer) => ({ answer, tier: id })));
   const list = [];
   let level = pools.findIndex((pool) => pool.length);
   while (level >= 0 && level < pools.length) {
@@ -788,7 +799,7 @@ function guessList() {
   if (!guessReady()) return [];
   if (state.guessPrompt !== state.prompt || !state.guessOrder) {
     state.guessPrompt = state.prompt;
-    state.guessOrder = buildGuesses(state.prompt);
+    state.guessOrder = acrossAlphabet(buildGuesses(state.prompt).map((item) => item.answer)).map((answer) => ({ answer, tier: "guess" }));
     learnPack(state.prompt, {
       source: "Guess",
       tiers: {
@@ -1306,6 +1317,7 @@ function learnPack(prompt, pack) {
     };
   }
   let added = false;
+  const touched = new Set();
   for (const tier of TIERS) {
     const list = entry.tiers[tier.id] || (entry.tiers[tier.id] = []);
     for (const name of pack.tiers[tier.id] || []) {
@@ -1316,10 +1328,15 @@ function learnPack(prompt, pack) {
       if (owned) continue;
       list.push(clean);
       added = true;
+      touched.add(tier.id);
       makeRoom(entry, tier.id);
     }
   }
   if (!added) return;
+  for (const id of touched) {
+    const list = entry.tiers[id] || [];
+    if (list.length > 1) entry.tiers[id] = acrossAlphabet(list);
+  }
   entry.at = Date.now();
   entry.source = pack.source || entry.source || "Generated";
   state.library = [entry, ...state.library.filter((item) => item !== entry)].slice(0, LIBRARY_CATEGORIES);
@@ -1344,6 +1361,7 @@ function rememberHeard(prompt, answer, tierId) {
   if (list.some((name) => sameAnswer(name, clean) || sameAnswer(name, answer))) return false;
   list.push(clean);
   makeRoom(entry, tierId);
+  if (looksAlphabetical(entry.tiers[tierId])) entry.tiers[tierId] = acrossAlphabet(entry.tiers[tierId]);
   entry.source = "Said";
   entry.at = Date.now();
   state.library = [entry, ...state.library.filter((item) => item !== entry)].slice(0, LIBRARY_CATEGORIES);
@@ -1477,14 +1495,36 @@ function button(className, text) {
 function libraryBlock() {
   const box = document.createElement("div");
   box.className = "library";
+  const search = document.createElement("input");
+  search.type = "search";
+  search.className = "library-search";
+  search.placeholder = "Search library";
+  search.value = state.libraryQuery || "";
+  search.spellcheck = false;
+  search.autocomplete = "off";
+  search.addEventListener("keydown", (event) => event.stopPropagation());
+  search.addEventListener("input", () => {
+    state.libraryQuery = search.value;
+    state.libraryStick = true;
+    render();
+    const next = shadow.querySelector("input.library-search");
+    if (!next) return;
+    next.focus();
+    const end = next.value.length;
+    next.setSelectionRange(end, end);
+  });
+  box.appendChild(search);
+  const needle = norm(state.libraryQuery);
   if (!state.libraryKey) {
     const add = button("go", "New category");
     add.addEventListener("click", () => {
       state.libraryKey = "new";
+      state.libraryEntryScroll = 0;
       state.libraryDraft = null;
       render();
     });
     box.appendChild(add);
+    const shown = state.library.filter((entry) => libraryMatches(entry, state.libraryQuery));
     if (!state.library.length) {
       const empty = document.createElement("p");
       empty.className = "meta";
@@ -1492,7 +1532,14 @@ function libraryBlock() {
       box.appendChild(empty);
       return box;
     }
-    for (const entry of state.library) {
+    if (!shown.length) {
+      const empty = document.createElement("p");
+      empty.className = "meta";
+      empty.textContent = "No matches.";
+      box.appendChild(empty);
+      return box;
+    }
+    for (const entry of shown) {
       const count = TIERS.reduce((sum, tier) => sum + ((entry.tiers && entry.tiers[tier.id] || []).length), 0);
       const node = button("answer", "");
       const label = document.createElement("b");
@@ -1505,6 +1552,7 @@ function libraryBlock() {
         event.stopPropagation();
         const scroller = shadow?.querySelector(".scroll");
         if (scroller) state.libraryScroll = scroller.scrollTop;
+        state.libraryEntryScroll = 0;
         state.libraryKey = norm(entry.prompt);
         state.libraryDraft = null;
         render();
@@ -1541,13 +1589,18 @@ function libraryBlock() {
       ? draft.tiers[tier.id]
       : Array.isArray(saved) ? saved.slice() : [];
   }
+  const promptHit = !needle || norm((entry && entry.prompt) || "").includes(needle);
   for (const tier of TIERS) {
+    const shown = lists[tier.id]
+      .map((name, index) => ({ name, index }))
+      .filter((item) => promptHit || norm(item.name).includes(needle));
+    if (needle && !promptHit && !shown.length) continue;
     const label = document.createElement("p");
     label.className = "tier-label";
     label.textContent = tier.label;
     label.style.color = tier.color;
     box.appendChild(label);
-    lists[tier.id].forEach((name, index) => {
+    shown.forEach(({ name, index }) => {
       const row = document.createElement("div");
       row.className = "lib-entry";
       const field = document.createElement("input");
@@ -1696,8 +1749,11 @@ function render() {
     stopExtension();
     return;
   }
-  const libraryList = shadow?.querySelector('.scroll[data-view="list"]');
-  if (libraryList) state.libraryScroll = libraryList.scrollTop;
+  const stick = state.libraryStick;
+  state.libraryStick = false;
+  const libraryPane = shadow?.querySelector(".scroll");
+  if (!stick && libraryPane?.dataset.view === "list") state.libraryScroll = libraryPane.scrollTop;
+  if (!stick && libraryPane?.dataset.view === "entry") state.libraryEntryScroll = libraryPane.scrollTop;
   rememberLibraryDraft();
   if (!onParty()) {
     root?.remove();
@@ -1986,8 +2042,13 @@ function render() {
   }
 
   strip.appendChild(scroll);
-  if (scroll.dataset.view === "list") {
-    const top = state.libraryScroll || 0;
+  if (scroll.dataset.view === "list" || scroll.dataset.view === "entry") {
+    const top = stick ? 0 : (scroll.dataset.view === "list" ? state.libraryScroll : state.libraryEntryScroll) || 0;
+    if (stick) {
+      if (scroll.dataset.view === "list") state.libraryScroll = 0;
+      else state.libraryEntryScroll = 0;
+    }
+    scroll.scrollTop = top;
     requestAnimationFrame(() => {
       scroll.scrollTop = top;
     });
@@ -2462,7 +2523,10 @@ chrome.storage.local.get(["mahora", "mahoraLibrary"]).then((stored) => {
   if (saved.local === "strata" || saved.local === "ollama" || saved.local === "waves") state.local = saved.local;
   if (saved.after === "again" || saved.after === "table" || saved.after === "exit") state.after = saved.after;
   if (typeof saved.advanced === "boolean") state.advanced = saved.advanced;
-  if (Array.isArray(stored.mahoraLibrary)) state.library = stored.mahoraLibrary;
+  if (Array.isArray(stored.mahoraLibrary)) {
+    state.library = stored.mahoraLibrary;
+    if (state.library.some((entry) => spreadEntry(entry))) saveLibrary();
+  }
   render();
   refreshLocals();
 }).catch(() => stopExtension());

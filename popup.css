@@ -40,7 +40,7 @@ button.row { display: flex; justify-content: space-between; gap: 8px; }
 button.row em { font-style: normal; color: #9a917f; }
 .back { display: flex; gap: 6px; align-items: center; }
 .back button { flex: none; padding: 4px 8px; }
-.back input, .add input, .entry input, select { width: 100%; padding: 4px 6px; }
+.back input, .add input, .entry input, .library-search, select { width: 100%; padding: 4px 6px; }
 .add, .entry { display: flex; gap: 4px; align-items: center; }
 .add input, .entry input { flex: 1; min-width: 0; }
 select { width: 92px; flex: none; }

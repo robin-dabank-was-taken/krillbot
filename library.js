@@ -141,6 +141,61 @@ function makeRoom(entry, tierId) {
   if (list.length > LIBRARY_PER_TIER) evictCheapest(entry);
 }
 
+function acrossAlphabet(list, max) {
+  const clean = [];
+  const seen = new Set();
+  for (const item of list || []) {
+    const name = String(item || "").replace(/\s+/g, " ").trim();
+    const key = norm(name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    clean.push(name);
+  }
+  const sorted = clean.slice().sort((a, b) => a.localeCompare(b));
+  const limit = Number(max);
+  const chosen = [];
+  if (limit > 0 && sorted.length > limit) {
+    const step = sorted.length / limit;
+    for (let index = 0; index < limit; index += 1) chosen.push(sorted[Math.floor(index * step)]);
+  } else {
+    chosen.push(...sorted);
+  }
+  for (let index = chosen.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    const held = chosen[index];
+    chosen[index] = chosen[swap];
+    chosen[swap] = held;
+  }
+  return chosen;
+}
+
+function looksAlphabetical(list) {
+  if (!Array.isArray(list) || list.length < 4) return false;
+  const sorted = list.slice().sort((a, b) => String(a).localeCompare(String(b)));
+  const same = (other) => list.every((name, index) => norm(name) === norm(other[index]));
+  return same(sorted) || same(sorted.slice().reverse());
+}
+
+function libraryMatches(entry, query) {
+  const needle = norm(query);
+  if (!needle) return true;
+  if (norm(entry && entry.prompt).includes(needle)) return true;
+  if (!entry || !entry.tiers) return false;
+  return TIERS.some((tier) => (entry.tiers[tier.id] || []).some((name) => norm(name).includes(needle)));
+}
+
+function spreadEntry(entry) {
+  if (!entry || !entry.tiers) return false;
+  let changed = false;
+  for (const tier of TIERS) {
+    const list = entry.tiers[tier.id];
+    if (!looksAlphabetical(list)) continue;
+    entry.tiers[tier.id] = acrossAlphabet(list);
+    changed = true;
+  }
+  return changed;
+}
+
 function settleEntry(entry) {
   const order = ["krillion", "deepcut", "rare", "schooler", "plankton"];
   for (const id of order) {

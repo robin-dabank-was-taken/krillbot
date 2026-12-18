@@ -161,19 +161,22 @@ async function categoryNames(topic) {
     .filter((hit) => hit.score >= 4)
     .sort((a, b) => b.score - a.score);
   for (const hit of hits) {
-    const members = await wiki({
-      action: "query",
-      list: "categorymembers",
-      cmtitle: hit.title,
-      cmlimit: "80",
-      cmtype: "page",
-    });
     const names = [];
     const seen = new Set();
-    for (const member of (members.query && members.query.categorymembers) || []) {
-      uniquePush(names, seen, member.title.replace(/_/g, " "));
+    for (const letter of ["a", "e", "i", "m", "q", "u"]) {
+      const members = await wiki({
+        action: "query",
+        list: "categorymembers",
+        cmtitle: hit.title,
+        cmlimit: "12",
+        cmtype: "page",
+        cmstartsortkeyprefix: letter,
+      });
+      for (const member of (members.query && members.query.categorymembers) || []) {
+        uniquePush(names, seen, member.title.replace(/_/g, " "));
+      }
     }
-    if (names.length >= 8) return { title: hit.title, names };
+    if (names.length >= 8) return { title: hit.title, names: acrossAlphabet(names) };
   }
   return { title: "", names: [] };
 }
@@ -204,12 +207,7 @@ function namesFromWikiHtml(html) {
 }
 
 function sampleNames(list) {
-  const max = 60;
-  if (list.length <= max) return list;
-  const out = [];
-  const step = list.length / max;
-  for (let index = 0; index < max; index++) out.push(list[Math.floor(index * step)]);
-  return out;
+  return acrossAlphabet(list, 60);
 }
 
 async function proseNames(topic) {
@@ -390,7 +388,10 @@ function assignTiers(names, counts, explicit) {
     if (explicit.has(key)) tiers[explicit.get(key)].push(name);
     else rest.push(name);
   }
-  rest.sort((a, b) => (counts.get(norm(b)) || 0) - (counts.get(norm(a)) || 0));
+  const mixed = acrossAlphabet(rest);
+  mixed.sort((a, b) => (counts.get(norm(b)) || 0) - (counts.get(norm(a)) || 0));
+  rest.length = 0;
+  rest.push(...mixed);
   const cuts = [0.12, 0.28, 0.55, 0.8, 1];
   const labels = MAHORA_TIERS;
   rest.forEach((name, index) => {
@@ -399,7 +400,7 @@ function assignTiers(names, counts, explicit) {
     if (bucket < 0) bucket = labels.length - 1;
     tiers[labels[bucket]].push(name);
   });
-  shuffleNames(tiers.deepcut);
+  for (const id of MAHORA_TIERS) tiers[id] = acrossAlphabet(tiers[id]);
   return { tiers, placed };
 }
 
@@ -449,7 +450,7 @@ function parseAiTiers(raw) {
     for (const item of list) {
       const name = goodName(typeof item === "string" ? item : item && (item.answer || item.name));
       const key = norm(name);
-      if (!name || seen.has(key) || tiers[id].length >= 3) continue;
+      if (!name || seen.has(key)) continue;
       seen.add(key);
       tiers[id].push(name);
     }
@@ -463,7 +464,7 @@ function parseAiTiers(raw) {
     }
   };
   absorb(data);
-  shuffleNames(tiers.deepcut);
+  for (const id of MAHORA_TIERS) tiers[id] = acrossAlphabet(tiers[id], 3);
   return tiers;
 }
 
@@ -1493,8 +1494,7 @@ function capSheetNames(tiers) {
   const next = emptyTiers();
   const seen = new Set();
   for (const id of MAHORA_TIERS) {
-    for (const name of (tiers && tiers[id]) || []) {
-      if (next[id].length >= 12) break;
+    for (const name of acrossAlphabet((tiers && tiers[id]) || [], 12)) {
       keepSheetName(next[id], seen, name);
     }
   }
@@ -1520,22 +1520,19 @@ function bucketSelections(rows) {
     if (!name || name.length > 60 || !Number.isFinite(count) || count < 1) continue;
     clean.push({ name, count });
   }
-  clean.sort((a, b) => a.count - b.count);
+  const byName = new Map(clean.map((item) => [norm(item.name), item]));
+  const ordered = acrossAlphabet(clean.map((item) => item.name)).map((name) => byName.get(norm(name))).filter(Boolean);
+  ordered.sort((a, b) => a.count - b.count);
   const tiers = emptyTiers();
   const seen = new Set();
   const bands = ["krillion", "deepcut", "rare", "schooler", "plankton"];
-  const picks = clean.length > 60
-    ? [...clean.slice(0, 36), ...clean.slice(-24)]
-    : clean;
-  const width = Math.max(1, Math.ceil(picks.length / bands.length));
+  const width = Math.max(1, Math.ceil(ordered.length / bands.length));
   bands.forEach((id, index) => {
-    const slice = picks.slice(index * width, (index + 1) * width);
-    for (const item of slice) {
-      if (tiers[id].length >= 12) break;
-      keepSheetName(tiers[id], seen, item.name);
+    const slice = ordered.slice(index * width, (index + 1) * width);
+    for (const name of acrossAlphabet(slice.map((item) => item.name), 12)) {
+      keepSheetName(tiers[id], seen, name);
     }
   });
-  shuffleNames(tiers.deepcut);
   return tiers;
 }
 
@@ -1547,10 +1544,10 @@ function bucketScored(rows) {
     const tier = row && (row.tier || row[1]);
     const score = row && (row.score || row[2]);
     const id = scoreTier(tier, score);
-    if (!id || tiers[id].length >= 12) continue;
+    if (!id) continue;
     keepSheetName(tiers[id], seen, name);
   }
-  shuffleNames(tiers.deepcut);
+  for (const id of MAHORA_TIERS) tiers[id] = acrossAlphabet(tiers[id], 12);
   return tiers;
 }
 
@@ -1675,6 +1672,7 @@ async function askSheets(prompt) {
       if (query.allows && !query.allows(name)) continue;
       keepSheetName(tiers[id], seen, name);
     }
+    tiers[id] = acrossAlphabet(tiers[id]);
   }
   if (!MAHORA_TIERS.some((id) => tiers[id].length)) return null;
   return { tiers, source: "Sheets" };

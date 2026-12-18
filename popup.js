@@ -4,6 +4,11 @@ let focus = "";
 let status = "";
 let writing = false;
 let dirty = false;
+let renderedFocus = null;
+let listScroll = 0;
+let entryScroll = 0;
+let libraryQuery = "";
+let stickScroll = false;
 
 const app = document.querySelector("#app");
 
@@ -29,6 +34,7 @@ async function load() {
   const stored = await chrome.storage.local.get(["mahoraLibrary", "mahoraLive"]);
   library = Array.isArray(stored.mahoraLibrary) ? stored.mahoraLibrary : [];
   live = stored.mahoraLive || { prompt: "", inMatch: false };
+  if (library.some((entry) => spreadEntry(entry))) await persist();
   render();
 }
 
@@ -62,6 +68,19 @@ function button(className, text) {
 }
 
 function render() {
+  const current = app.querySelector("main");
+  if (current && renderedFocus !== null) {
+    if (renderedFocus) entryScroll = current.scrollTop;
+    else listScroll = current.scrollTop;
+  }
+  if (focus && focus !== renderedFocus) entryScroll = 0;
+  const top = stickScroll ? 0 : focus ? entryScroll : listScroll;
+  if (stickScroll) {
+    if (focus) entryScroll = 0;
+    else listScroll = 0;
+    stickScroll = false;
+  }
+  const searching = document.activeElement && document.activeElement.classList.contains("library-search");
   app.replaceChildren();
   const header = document.createElement("header");
   const image = document.createElement("img");
@@ -85,6 +104,8 @@ function render() {
     });
     main.appendChild(banner);
   }
+  main.appendChild(searchField());
+  const needle = norm(libraryQuery);
   if (!focus) {
     const add = button("go", "New category");
     add.addEventListener("click", () => {
@@ -92,13 +113,19 @@ function render() {
       render();
     });
     main.appendChild(add);
+    const shown = library.filter((entry) => libraryMatches(entry, libraryQuery));
     if (!library.length) {
       const empty = document.createElement("p");
       empty.className = "meta";
       empty.textContent = "Nothing saved yet.";
       main.appendChild(empty);
+    } else if (!shown.length) {
+      const empty = document.createElement("p");
+      empty.className = "meta";
+      empty.textContent = "No matches.";
+      main.appendChild(empty);
     }
-    for (const entry of library) {
+    for (const entry of shown) {
       const node = button("row", "");
       const label = document.createElement("b");
       label.textContent = entry.prompt || "Untitled";
@@ -127,14 +154,19 @@ function render() {
     head.append(back, prompt);
     main.appendChild(head);
     const lists = {};
+    const promptHit = !needle || norm((entry && entry.prompt) || "").includes(needle);
     for (const tier of TIERS) {
       lists[tier.id] = ((entry && entry.tiers && entry.tiers[tier.id]) || []).slice();
+      const shown = lists[tier.id]
+        .map((answer, index) => ({ answer, index }))
+        .filter((item) => promptHit || norm(item.answer).includes(needle));
+      if (needle && !promptHit && !shown.length) continue;
       const label = document.createElement("p");
       label.className = "tier";
       label.textContent = tier.label;
       label.style.color = tier.color;
       main.appendChild(label);
-      lists[tier.id].forEach((answer, index) => {
+      shown.forEach(({ answer, index }) => {
         const row = document.createElement("div");
         row.className = "entry";
         const field = document.createElement("input");
@@ -250,6 +282,35 @@ function render() {
   note.className = "status";
   note.textContent = status;
   app.append(header, main, note);
+  main.scrollTop = top;
+  requestAnimationFrame(() => {
+    main.scrollTop = top;
+  });
+  renderedFocus = focus;
+  if (searching) {
+    const next = app.querySelector("input.library-search");
+    if (next) {
+      next.focus();
+      const end = next.value.length;
+      next.setSelectionRange(end, end);
+    }
+  }
+}
+
+function searchField() {
+  const input = document.createElement("input");
+  input.type = "search";
+  input.className = "library-search";
+  input.placeholder = "Search library";
+  input.value = libraryQuery;
+  input.spellcheck = false;
+  input.autocomplete = "off";
+  input.addEventListener("input", () => {
+    libraryQuery = input.value;
+    stickScroll = true;
+    render();
+  });
+  return input;
 }
 
 function sameText(a, b) {

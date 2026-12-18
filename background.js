@@ -1,4 +1,4 @@
-importScripts("scrape.js");
+importScripts("library.js", "scrape.js");
 
 async function localUp(url) {
   try {
