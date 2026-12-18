@@ -34,7 +34,7 @@ async function load() {
   const stored = await chrome.storage.local.get(["mahoraLibrary", "mahoraLive"]);
   library = Array.isArray(stored.mahoraLibrary) ? stored.mahoraLibrary : [];
   live = stored.mahoraLive || { prompt: "", inMatch: false };
-  if (library.some((entry) => spreadEntry(entry))) await persist();
+  if (library.some((entry) => spreadEntry(entry) || trimEntry(entry))) await persist();
   render();
 }
 

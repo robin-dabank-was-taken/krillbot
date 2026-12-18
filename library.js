@@ -131,14 +131,22 @@ function libraryName(answer) {
   return typed;
 }
 
-function evictCheapest(entry) {
-  const victim = TIERS.map((tier) => tier.id).find((id) => (entry.tiers[id] || []).length > (TIER_RESERVE[id] || 0));
-  if (victim) entry.tiers[victim].shift();
+function trimEntry(entry) {
+  if (!entry || !entry.tiers) return false;
+  let changed = false;
+  for (const id of ["plankton", "schooler", "rare"]) {
+    const list = entry.tiers[id] || (entry.tiers[id] = []);
+    const keep = TIER_RESERVE[id] || 0;
+    while (list.length > keep) {
+      list.shift();
+      changed = true;
+    }
+  }
+  return changed;
 }
 
-function makeRoom(entry, tierId) {
-  const list = entry.tiers[tierId] || [];
-  if (list.length > LIBRARY_PER_TIER) evictCheapest(entry);
+function makeRoom(entry) {
+  trimEntry(entry);
 }
 
 function acrossAlphabet(list, max) {
@@ -197,12 +205,5 @@ function spreadEntry(entry) {
 }
 
 function settleEntry(entry) {
-  const order = ["krillion", "deepcut", "rare", "schooler", "plankton"];
-  for (const id of order) {
-    let extra = (entry.tiers[id] || []).length - LIBRARY_PER_TIER;
-    while (extra > 0) {
-      evictCheapest(entry);
-      extra -= 1;
-    }
-  }
+  trimEntry(entry);
 }

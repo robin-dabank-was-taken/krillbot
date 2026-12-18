@@ -2525,7 +2525,7 @@ chrome.storage.local.get(["mahora", "mahoraLibrary"]).then((stored) => {
   if (typeof saved.advanced === "boolean") state.advanced = saved.advanced;
   if (Array.isArray(stored.mahoraLibrary)) {
     state.library = stored.mahoraLibrary;
-    if (state.library.some((entry) => spreadEntry(entry))) saveLibrary();
+    if (state.library.some((entry) => spreadEntry(entry) || trimEntry(entry))) saveLibrary();
   }
   render();
   refreshLocals();
