@@ -1,8 +1,9 @@
 const fs = require("fs");
 const vm = require("vm");
 
+vm.runInThisContext(fs.readFileSync(__dirname + "/library.js", "utf8"), { filename: "library.js" });
 vm.runInThisContext(
-  fs.readFileSync(__dirname + "/content.js", "utf8").split("chrome.runtime.onMessage.addListener")[0],
+  fs.readFileSync(__dirname + "/content.js", "utf8").split("chrome.storage.onChanged.addListener")[0],
   { filename: "content.js" }
 );
 

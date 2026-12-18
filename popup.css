@@ -1,0 +1,49 @@
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  width: 360px;
+  max-height: 560px;
+  font: 12px/1.35 ui-sans-serif, system-ui, sans-serif;
+  color: #e7e1d6;
+  background: #10141c;
+}
+header {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border-bottom: 1px solid #2a261c;
+}
+header img { width: 22px; height: 22px; }
+header strong { display: block; letter-spacing: .12em; font-size: 11px; }
+header span { color: #9a917f; font-size: 10px; }
+main { max-height: 500px; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.live {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid #ffd166;
+  border-radius: 4px;
+  background: #2a2418;
+  color: #ffd166;
+}
+button, input, select {
+  font: inherit;
+  color: #e7e1d6;
+  background: #161b26;
+  border: 1px solid #2c3344;
+  border-radius: 4px;
+}
+button { text-align: left; padding: 4px 6px; cursor: pointer; }
+button.go { background: #2a2418; border-color: #ffd166; color: #ffd166; text-align: center; }
+button.row { display: flex; justify-content: space-between; gap: 8px; }
+button.row em { font-style: normal; color: #9a917f; }
+.back { display: flex; gap: 6px; align-items: center; }
+.back button { flex: none; padding: 4px 8px; }
+.back input, .add input, .entry input, select { width: 100%; padding: 4px 6px; }
+.add, .entry { display: flex; gap: 4px; align-items: center; }
+.add input, .entry input { flex: 1; min-width: 0; }
+select { width: 92px; flex: none; }
+.tier { margin: 6px 0 0; font-size: 10px; }
+.meta, .status { margin: 0; color: #9a917f; }
+.status { padding: 0 10px 8px; }

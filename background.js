@@ -43,6 +43,33 @@ async function messageActiveTab(type) {
   chrome.tabs.sendMessage(tab.id, { type }).catch(() => {});
 }
 
+function onKrillion(url) {
+  return typeof url === "string" && url.startsWith("https://krillion.io/");
+}
+
+function syncPopup(tabId, url) {
+  if (!tabId) return;
+  chrome.action.setPopup({ tabId, popup: onKrillion(url) ? "" : "popup.html" });
+}
+
+function syncOpenTabs() {
+  chrome.tabs.query({}).then((tabs) => {
+    for (const tab of tabs) syncPopup(tab.id, tab.url);
+  }).catch(() => {});
+}
+
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (info.url || tab.url) syncPopup(tabId, info.url || tab.url);
+});
+
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  chrome.tabs.get(tabId).then((tab) => syncPopup(tabId, tab.url)).catch(() => {});
+});
+
+chrome.runtime.onInstalled.addListener(syncOpenTabs);
+chrome.runtime.onStartup.addListener(syncOpenTabs);
+syncOpenTabs();
+
 chrome.action.onClicked.addListener(() => {
   messageActiveTab("toggle");
 });

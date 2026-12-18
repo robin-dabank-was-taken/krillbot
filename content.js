@@ -1,10 +1,3 @@
-const TIERS = [
-  { id: "plankton", label: "Plankton", color: "#8fa3c4" },
-  { id: "schooler", label: "Schooler", color: "#4de3ff" },
-  { id: "rare", label: "Rare", color: "#ff5252" },
-  { id: "deepcut", label: "Deep Cut", color: "#9d7bff" },
-  { id: "krillion", label: "Krillion", color: "#ffd166" },
-];
 
 const state = {
   open: true,
@@ -61,14 +54,6 @@ function stopExtension() {
   if (saidObserver) saidObserver.disconnect();
 }
 
-function norm(value) {
-  return String(value || "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
 
 function ruleWords(fragment) {
   return String(fragment || "")
@@ -309,9 +294,6 @@ function playable(tierId) {
 }
 
 const BASE_LADDER = ["plankton", "schooler", "rare", "deepcut", "krillion"];
-const LIBRARY_CATEGORIES = 1600;
-const LIBRARY_PER_TIER = 40;
-const TIER_RESERVE = { plankton: 5, schooler: 4, rare: 3, deepcut: 0, krillion: 0 };
 const ASCENDANT_WEIGHT = { plankton: 30, schooler: 30, rare: 20, deepcut: 15, krillion: 5 };
 
 function scatterBase() {
@@ -836,15 +818,6 @@ function answerList() {
   return guessList();
 }
 
-function asTyped(text) {
-  return String(text || "").replace(/[A-Za-z]+(?:'[A-Za-z]+)?/g, (word) => {
-    const core = word.replace(/'/g, "");
-    if (core === "I") return "I";
-    if (core === core.toUpperCase()) return word.toLowerCase();
-    if (/[A-Z]/.test(core.slice(1))) return word;
-    return word.toLowerCase();
-  });
-}
 
 async function writeAnswer(answer, human, token) {
   answer = asTyped(answer);
@@ -992,107 +965,6 @@ function answerFailed(answer) {
   return [...document.querySelectorAll(".pf-say")].some((node) => isWrongBubble(node) && norm(node.textContent) === key);
 }
 
-const SHORTCUTS = {
-  "united states": "US",
-  "the united states": "US",
-  "united states of america": "US",
-  "united kingdom": "UK",
-  "great britain": "UK",
-  "united arab emirates": "UAE",
-  "new zealand": "NZ",
-  "papua new guinea": "PNG",
-  "dominican republic": "DR",
-  "central african republic": "CAR",
-  "democratic republic of the congo": "DRC",
-  "european union": "EU",
-  "united nations": "UN",
-  "world health organization": "WHO",
-  "north atlantic treaty organization": "NATO",
-  "federal bureau of investigation": "FBI",
-  "central intelligence agency": "CIA",
-  "national aeronautics and space administration": "NASA",
-  "artificial intelligence": "AI",
-  "los angeles": "LA",
-  "san francisco": "SF",
-  "new york city": "NYC",
-  "washington dc": "DC",
-  "district of columbia": "DC",
-  "alabama": "AL",
-  "alaska": "AK",
-  "arizona": "AZ",
-  "arkansas": "AR",
-  "california": "CA",
-  "colorado": "CO",
-  "connecticut": "CT",
-  "delaware": "DE",
-  "florida": "FL",
-  "georgia": "GA",
-  "hawaii": "HI",
-  "idaho": "ID",
-  "illinois": "IL",
-  "indiana": "IN",
-  "iowa": "IA",
-  "kansas": "KS",
-  "kentucky": "KY",
-  "louisiana": "LA",
-  "maine": "ME",
-  "maryland": "MD",
-  "massachusetts": "MA",
-  "michigan": "MI",
-  "minnesota": "MN",
-  "mississippi": "MS",
-  "missouri": "MO",
-  "montana": "MT",
-  "nebraska": "NE",
-  "nevada": "NV",
-  "new hampshire": "NH",
-  "new jersey": "NJ",
-  "new mexico": "NM",
-  "new york": "NY",
-  "north carolina": "NC",
-  "north dakota": "ND",
-  "ohio": "OH",
-  "oklahoma": "OK",
-  "oregon": "OR",
-  "pennsylvania": "PA",
-  "rhode island": "RI",
-  "south carolina": "SC",
-  "south dakota": "SD",
-  "tennessee": "TN",
-  "texas": "TX",
-  "utah": "UT",
-  "vermont": "VT",
-  "virginia": "VA",
-  "washington": "WA",
-  "west virginia": "WV",
-  "wisconsin": "WI",
-  "wyoming": "WY",
-};
-
-function initials(answer) {
-  if (!/\b(agency|bureau|commission|board|administration|office|institute|service|authority|force|guard)\b/i.test(answer)) return "";
-  const skip = new Set("a an the of and for in on to de".split(" "));
-  const letters = norm(answer).split(" ").filter((word) => word && !skip.has(word)).map((word) => word[0]);
-  if (letters.length < 2) return "";
-  const short = letters.join("");
-  if (short.length >= norm(answer).replace(/ /g, "").length) return "";
-  return short;
-}
-
-function shortcutOf(answer) {
-  return SHORTCUTS[norm(answer)] || initials(answer);
-}
-
-function libraryName(answer) {
-  const clean = String(answer || "").replace(/\s+/g, " ").trim();
-  if (clean.length < 2) return "";
-  if (clean.length <= 25) return clean;
-  const short = shortcutOf(clean);
-  if (!short) return "";
-  const typed = asTyped(short).replace(/\s+/g, " ").trim();
-  if (typed.length < 2 || typed.length > 25) return "";
-  return typed;
-}
 
 function formToType(answer) {
   const short = shortcutOf(answer);
@@ -1273,26 +1145,6 @@ function namesFromLines(text) {
   return list;
 }
 
-function evictCheapest(entry) {
-  const victim = TIERS.map((tier) => tier.id).find((id) => (entry.tiers[id] || []).length > (TIER_RESERVE[id] || 0));
-  if (victim) entry.tiers[victim].shift();
-}
-
-function makeRoom(entry, tierId) {
-  const list = entry.tiers[tierId] || [];
-  if (list.length > LIBRARY_PER_TIER) evictCheapest(entry);
-}
-
-function settleEntry(entry) {
-  const order = ["krillion", "deepcut", "rare", "schooler", "plankton"];
-  for (const id of order) {
-    let extra = (entry.tiers[id] || []).length - LIBRARY_PER_TIER;
-    while (extra > 0) {
-      evictCheapest(entry);
-      extra -= 1;
-    }
-  }
-}
 
 function refreshLibraryPack(prompt) {
   if (norm(state.prompt) !== norm(prompt) || state.pack?.source !== "Library") return;
@@ -1560,6 +1412,8 @@ function css() {
     button.go { background: #2a2418; border-color: #ffd166; color: #ffd166; text-align: center; }
     .meta, .status, .purpose { margin: 0; padding: 0 8px 4px; color: #9a917f; }
     .prompt { margin: 6px 8px 0; color: #fff; flex: none; }
+    .live-box { margin: 6px 8px 0; padding: 4px 6px; border: 1px solid #ffd166; border-radius: 4px; flex: none; max-height: 140px; overflow: auto; }
+    .live-box .meta { margin: 0; }
     .row { display: flex; justify-content: space-between; align-items: center; padding: 0 8px 8px; color: #9a917f; }
     .row input { accent-color: #ffd166; }
     .key { display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px; color: #9a917f; font-size: 10px; }
@@ -1806,6 +1660,37 @@ function libraryBlock() {
   return box;
 }
 
+function liveBlock() {
+  const entry = findLibrary(state.prompt);
+  const box = document.createElement("div");
+  box.className = "live-box";
+  const title = document.createElement("p");
+  title.className = "meta";
+  const total = entry ? TIERS.reduce((sum, tier) => sum + ((entry.tiers[tier.id] || []).length), 0) : 0;
+  title.textContent = "Live · " + total + " saved";
+  box.appendChild(title);
+  if (!entry) {
+    const empty = document.createElement("p");
+    empty.className = "meta";
+    empty.textContent = "Answers from this round show up here.";
+    box.appendChild(empty);
+    return box;
+  }
+  const recent = [];
+  for (const tier of TIERS) {
+    for (const answer of entry.tiers[tier.id] || []) recent.push({ answer, tier });
+  }
+  for (const item of recent.slice(-8).reverse()) {
+    const row = document.createElement("p");
+    row.className = "meta";
+    const tier = tierMeta(item.tier);
+    row.style.color = tier ? tier.color : "";
+    row.textContent = item.answer;
+    box.appendChild(row);
+  }
+  return box;
+}
+
 function render() {
   if (!extensionAlive()) {
     stopExtension();
@@ -1967,6 +1852,9 @@ function render() {
     });
     row.append(field, tierPick, add);
     strip.appendChild(row);
+  }
+  if (state.prompt && !state.libraryOpen && (answerInput() || document.querySelector(".pf-seat, .ds-card"))) {
+    strip.appendChild(liveBlock());
   }
 
   const scroll = document.createElement("div");
@@ -2479,18 +2367,52 @@ function followAfter() {
   render();
 }
 
+function editingStrip() {
+  const active = shadow?.activeElement;
+  return !!(active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+}
+
+function publishLive() {
+  if (!extensionAlive()) return;
+  const inMatch = onParty() && !!state.prompt && (!!answerInput() || !!document.querySelector(".pf-seat, .ds-card"));
+  const nextKey = (inMatch ? "1" : "0") + "|" + (state.prompt || "");
+  if (nextKey === state.liveKey) return;
+  state.liveKey = nextKey;
+  chrome.storage.local.set({ mahoraLive: { prompt: state.prompt || "", inMatch } }).catch(() => {});
+}
+
+function applyStoredLibrary(next) {
+  state.library = Array.isArray(next) ? next : [];
+  const entry = state.prompt ? findLibrary(state.prompt) : null;
+  if (entry && state.pack?.ok) {
+    if (state.pack.source === "Library") {
+      state.pack = packFrom(entry);
+    } else {
+      for (const tier of TIERS) {
+        const list = state.pack.tiers[tier.id] || (state.pack.tiers[tier.id] = []);
+        for (const name of entry.tiers[tier.id] || []) {
+          if (!list.some((item) => sameAnswer(item, name))) list.push(name);
+        }
+      }
+    }
+  }
+  if (state.open && !editingStrip() && !state.busy) render();
+}
+
 function tick() {
   if (!extensionAlive()) {
     stopExtension();
     return;
   }
   if (!onParty()) {
+    publishLive();
     if (root) {
       root.remove();
       root = null;
     }
     return;
   }
+  publishLive();
   const heard = harvestOthers();
   if (heard && !state.busy && state.open) {
     const typingKey = shadow?.activeElement && /^(INPUT|TEXTAREA)$/.test(shadow.activeElement.tagName);
@@ -2511,6 +2433,11 @@ function tick() {
   wasEnabled = enabled;
   tryAuto();
 }
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.mahoraLibrary) return;
+  applyStoredLibrary(changes.mahoraLibrary.newValue);
+});
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === "toggle") {
