@@ -31,6 +31,10 @@ const state = {
   advanced: false,
   localUp: { ollama: false, strata: false },
   library: [],
+  libraryOpen: false,
+  libraryKey: "",
+  libraryDraft: null,
+  ignore: new Set(),
 };
 
 let root;
@@ -73,12 +77,19 @@ function ruleWords(fragment) {
     .replace(/[–—]/g, "-")
     .split(/\s*(?:,|\bor\b|\band\b)\s*/g)
     .map((word) => word.replace(/^[^a-z]+|[^a-z]+$/g, ""))
-    .map((word) => word.replace(/^(?:the\s+)?(?:letter|word|phrase)\s+/, ""))
+    .map((word) => word.replace(/^(?:(?:a|an|the)\s+)+/, ""))
+    .map((word) => word.replace(/^(?:letter|word|phrase)\s+/, ""))
     .filter((word) => word && word !== "letter" && word !== "word" && word !== "phrase");
 }
 
 function rulePiece(word) {
-  if (word === "vowel" || word === "consonant") return { kind: word, value: word };
+  const cleaned = String(word || "").replace(/^(?:a|an|the)?(vowel|consonant)$/, "$1");
+  if (cleaned === "vowel" || cleaned === "consonant") return { kind: cleaned, value: cleaned };
+  if (cleaned === "number" || cleaned === "digit") return { kind: "number", value: "number" };
+  if (cleaned === "space") return { kind: "space", value: "space" };
+  if (cleaned === "hyphen" || cleaned === "dash") return { kind: "hyphen", value: "hyphen" };
+  const range = String(word || "").match(/^([a-z])-([a-z])$/);
+  if (range && range[1] <= range[2]) return { kind: "range", value: range[1] + range[2] };
   if (word.length === 1) return { kind: "letter", value: word };
   return { kind: "fragment", value: word };
 }
@@ -87,9 +98,11 @@ function constraintsOf(prompt) {
   const text = String(prompt || "").toLowerCase().replace(/[“”"'`]/g, "").replace(/[–—]/g, "-");
   const letters = text.match(/(\d+)\s*[- ]\s*letters?/);
   const both = text.match(/start(?:s|ing)? and end(?:s|ing)? with (?:a |an )?(vowel|consonant)/);
-  const start = both ? null : text.match(/(?:start(?:s|ing)?|begin(?:s|ning)?)\s+with(?:\s+the\s+(?:letter|word))?\s+([^.(]+)/);
-  const end = both ? null : text.match(/end(?:s|ing)?\s+(?:with|in)(?:\s+(?:a|an|the))?(?:\s+(?:letter|word))?\s+([^.(]+)/);
-  const hold = text.match(/contain(?:s|ing)?(?:\s+the\s+(?:letter|word))?\s+([^.(]+)/);
+  const article = "(?:\\s+(?:a|an|the)(?=\\s+(?:vowel|consonant|letter|word|phrase|number|digit|space|hyphen|dash)))?";
+  const label = "(?:\\s+(?:letter|word|phrase))?";
+  const start = both ? null : text.match(new RegExp("(?:start(?:s|ing)?|begin(?:s|ning)?)\\s+with" + article + label + "\\s+([^.()]+)"));
+  const end = both ? null : text.match(new RegExp("end(?:s|ing)?\\s+(?:with|in)" + article + label + "\\s+([^.()]+)"));
+  const hold = text.match(new RegExp("contain(?:s|ing)?" + article + label + "\\s+([^.()]+)"));
   return {
     starts: both ? [{ kind: both[1], value: both[1] }] : start ? ruleWords(start[1]).map(rulePiece) : [],
     ends: both ? [{ kind: both[1], value: both[1] }] : end ? ruleWords(end[1]).map(rulePiece) : [],
@@ -103,8 +116,16 @@ function pieceFits(name, piece, where) {
   const key = shown.replace(/ /g, "");
   if (!key) return false;
   const letter = where === "start" ? key[0] : key[key.length - 1];
-  if (piece.kind === "vowel") return "aeiou".includes(letter);
-  if (piece.kind === "consonant") return letter && !"aeiou".includes(letter);
+  if (piece.kind === "vowel") return where === "hold" ? /[aeiou]/.test(key) : "aeiou".includes(letter);
+  if (piece.kind === "consonant") return where === "hold" ? /[b-df-hj-np-tv-z]/.test(key) : !!(letter && !"aeiou".includes(letter));
+  if (piece.kind === "number") return /\d/.test(String(name));
+  if (piece.kind === "space") return /\s/.test(String(name));
+  if (piece.kind === "hyphen") return /[-–—]/.test(String(name));
+  if (piece.kind === "range") {
+    const edge = where === "end" ? key[key.length - 1] : where === "hold" ? "" : letter;
+    if (edge) return edge >= piece.value[0] && edge <= piece.value[1];
+    return [...key].some((item) => item >= piece.value[0] && item <= piece.value[1]);
+  }
   const pieceKey = String(piece.value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   if (!pieceKey) return false;
   if (piece.kind === "letter") return where === "hold" ? key.includes(pieceKey) : letter === pieceKey;
@@ -169,7 +190,7 @@ function isWrongBubble(node) {
 function tierInPack(key) {
   if (!state.pack?.tiers) return "";
   for (const tier of TIERS) {
-    if ((state.pack.tiers[tier.id] || []).some((name) => norm(name) === key)) return tier.id;
+    if ((state.pack.tiers[tier.id] || []).some((name) => sameAnswer(name, key))) return tier.id;
   }
   return "";
 }
@@ -177,7 +198,7 @@ function tierInPack(key) {
 function dropSuggestions(key) {
   if (!state.pack?.tiers) return;
   for (const tier of TIERS) {
-    state.pack.tiers[tier.id] = (state.pack.tiers[tier.id] || []).filter((name) => norm(name) !== key);
+    state.pack.tiers[tier.id] = (state.pack.tiers[tier.id] || []).filter((name) => !sameAnswer(name, key));
   }
 }
 
@@ -187,7 +208,7 @@ function forgetLibrary(prompt, key) {
   let changed = false;
   for (const tier of TIERS) {
     const list = entry.tiers[tier.id] || [];
-    const next = list.filter((name) => norm(name) !== key);
+    const next = list.filter((name) => !sameAnswer(name, key));
     if (next.length !== list.length) {
       entry.tiers[tier.id] = next;
       changed = true;
@@ -198,7 +219,7 @@ function forgetLibrary(prompt, key) {
 
 function wipeInput(key) {
   const input = answerInput();
-  if (!input || norm(input.value) !== key) return;
+  if (!input || !sameAnswer(input.value, key)) return;
   blankInput();
 }
 
@@ -221,6 +242,7 @@ function noteSaid() {
     const text = node.textContent.replace(/\s+/g, " ").trim();
     const key = norm(text);
     if (!key) return;
+    if (state.ignore.has(key)) return;
     if (node.classList.contains("caret")) return;
     if (isWrongBubble(node)) {
       if (state.wrong.has(key)) return;
@@ -249,8 +271,32 @@ function noteSaid() {
   return changed;
 }
 
+function bareAnswer(value) {
+  return norm(value).replace(/^(?:a|an|the)\s+/, "");
+}
+
+function sameAnswer(a, b) {
+  const left = norm(a);
+  const right = norm(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const bareLeft = bareAnswer(left);
+  const bareRight = bareAnswer(right);
+  return !!bareLeft && bareLeft === bareRight;
+}
+
 function alreadySaid(answer) {
-  return state.said.has(norm(answer)) || state.burned.has(norm(answer));
+  const key = norm(answer);
+  if (!key) return false;
+  if (state.said.has(key) || state.burned.has(key)) return true;
+  for (const said of state.said) if (sameAnswer(key, said)) return true;
+  for (const said of state.burned) if (sameAnswer(key, said)) return true;
+  const short = norm(shortcutOf(answer));
+  if (short && state.said.has(short)) return true;
+  for (const said of state.said) {
+    if (norm(shortcutOf(said)) === key) return true;
+  }
+  return false;
 }
 
 function tierNames(id) {
@@ -263,6 +309,9 @@ function playable(tierId) {
 }
 
 const BASE_LADDER = ["plankton", "schooler", "rare", "deepcut", "krillion"];
+const LIBRARY_CATEGORIES = 1600;
+const LIBRARY_PER_TIER = 40;
+const TIER_RESERVE = { plankton: 5, schooler: 4, rare: 3, deepcut: 0, krillion: 0 };
 const ASCENDANT_WEIGHT = { plankton: 30, schooler: 30, rare: 20, deepcut: 15, krillion: 5 };
 
 function scatterBase() {
@@ -300,10 +349,6 @@ function baseList() {
   return lockedOrder("basePrompt", "baseOrder", scatterBase);
 }
 
-function byLength(list) {
-  return list.slice().sort((a, b) => a.length - b.length || a.localeCompare(b));
-}
-
 function mixAscendant() {
   const pools = BASE_LADDER.map((id) => {
     const answers = playable(id).map((answer) => ({ answer, tier: id }));
@@ -336,17 +381,38 @@ function ascendantList() {
   return lockedOrder("ascPrompt", "ascOrder", mixAscendant);
 }
 
-function mixAdapted() {
-  const deep = playable("deepcut").slice();
-  for (let index = deep.length - 1; index > 0; index -= 1) {
+function shuffleNames(list) {
+  const copy = list.slice();
+  for (let index = copy.length - 1; index > 0; index -= 1) {
     const swap = Math.floor(Math.random() * (index + 1));
-    const held = deep[index];
-    deep[index] = deep[swap];
-    deep[swap] = held;
+    const held = copy[index];
+    copy[index] = copy[swap];
+    copy[swap] = held;
   }
+  return copy;
+}
+
+function sameNames(left, right) {
+  if (left.length !== right.length) return false;
+  return left.every((name, index) => norm(name) === norm(right[index]));
+}
+
+function mixDeepCuts(list) {
+  if (list.length < 2) return list.slice();
+  const alpha = list.slice().sort((a, b) => a.localeCompare(b));
+  const reversed = alpha.slice().reverse();
+  let mixed = list.slice();
+  for (let attempt = 0; attempt < 24; attempt += 1) {
+    mixed = shuffleNames(list);
+    if (!sameNames(mixed, alpha) && !sameNames(mixed, reversed)) return mixed;
+  }
+  return mixed;
+}
+
+function mixAdapted() {
   return [
-    ...deep.map((answer) => ({ answer, tier: "deepcut" })),
-    ...byLength(playable("krillion")).map((answer) => ({ answer, tier: "krillion" })),
+    ...mixDeepCuts(playable("krillion")).map((answer) => ({ answer, tier: "krillion" })),
+    ...mixDeepCuts(playable("deepcut")).map((answer) => ({ answer, tier: "deepcut" })),
   ];
 }
 
@@ -537,6 +603,12 @@ function leadIn(pace, onTurn) {
   if (pace === "quick") return 65 + Math.random() * 100;
   if (onTurn) return 100 + Math.random() * 150;
   return 230 + Math.random() * 380;
+}
+
+function againPause(pace) {
+  if (pace === "urgent") return 50 + Math.random() * 80;
+  if (pace === "quick") return 160 + Math.random() * 280;
+  return 240 + Math.random() * 420;
 }
 
 function keyGap(pace, character, index, answer, roll) {
@@ -735,6 +807,16 @@ function guessList() {
   if (state.guessPrompt !== state.prompt || !state.guessOrder) {
     state.guessPrompt = state.prompt;
     state.guessOrder = buildGuesses(state.prompt);
+    learnPack(state.prompt, {
+      source: "Guess",
+      tiers: {
+        plankton: [],
+        schooler: state.guessOrder.map((item) => item.answer),
+        rare: [],
+        deepcut: [],
+        krillion: [],
+      },
+    });
   }
   return state.guessOrder.filter((item) => !alreadySaid(item.answer) && fits(item.answer, state.prompt));
 }
@@ -754,7 +836,18 @@ function answerList() {
   return guessList();
 }
 
+function asTyped(text) {
+  return String(text || "").replace(/[A-Za-z]+(?:'[A-Za-z]+)?/g, (word) => {
+    const core = word.replace(/'/g, "");
+    if (core === "I") return "I";
+    if (core === core.toUpperCase()) return word.toLowerCase();
+    if (/[A-Z]/.test(core.slice(1))) return word;
+    return word.toLowerCase();
+  });
+}
+
 async function writeAnswer(answer, human, token) {
+  answer = asTyped(answer);
   const input = answerInput();
   if (!input) return "wait";
   const blocked = taken(answer, token);
@@ -976,10 +1069,35 @@ const SHORTCUTS = {
   "wyoming": "WY",
 };
 
-function formToType(answer) {
-  const short = SHORTCUTS[norm(answer)];
-  if (!short || alreadySaid(short) || !fits(short, state.prompt)) return answer;
+function initials(answer) {
+  if (!/\b(agency|bureau|commission|board|administration|office|institute|service|authority|force|guard)\b/i.test(answer)) return "";
+  const skip = new Set("a an the of and for in on to de".split(" "));
+  const letters = norm(answer).split(" ").filter((word) => word && !skip.has(word)).map((word) => word[0]);
+  if (letters.length < 2) return "";
+  const short = letters.join("");
+  if (short.length >= norm(answer).replace(/ /g, "").length) return "";
   return short;
+}
+
+function shortcutOf(answer) {
+  return SHORTCUTS[norm(answer)] || initials(answer);
+}
+
+function libraryName(answer) {
+  const clean = String(answer || "").replace(/\s+/g, " ").trim();
+  if (clean.length < 2) return "";
+  if (clean.length <= 25) return clean;
+  const short = shortcutOf(clean);
+  if (!short) return "";
+  const typed = asTyped(short).replace(/\s+/g, " ").trim();
+  if (typed.length < 2 || typed.length > 25) return "";
+  return typed;
+}
+
+function formToType(answer) {
+  const short = shortcutOf(answer);
+  if (!short || alreadySaid(short) || !fits(short, state.prompt)) return asTyped(answer);
+  return asTyped(short);
 }
 
 async function keepAnswers() {
@@ -1018,15 +1136,13 @@ async function keepAnswers() {
     }
     if (awaitClear) {
       awaitClear = false;
-      const pace = typingPace();
-      const beat = pace === "urgent" ? 40 + Math.random() * 50 : pace === "quick" ? 100 + Math.random() * 80 : 180 + Math.random() * 200;
-      settleUntil = Date.now() + beat;
+      settleUntil = Date.now() + againPause(typingPace());
     }
     if (settleUntil > Date.now()) {
       await sleep(Math.min(45, settleUntil - Date.now()));
       continue;
     }
-    if (bar && state.said.has(norm(bar)) && norm(bar) !== norm(sentAnswer)) {
+    if (bar && alreadySaid(bar) && !sameAnswer(bar, sentAnswer)) {
       state.status = "Someone said " + bar + ".";
       render();
       await clearAnswer(token, human());
@@ -1075,7 +1191,10 @@ async function keepAnswers() {
       state.burned.add(norm(sentAnswer));
       sentAnswer = "";
       sentFull = "";
-      if (shortcutFailed) continue;
+      if (shortcutFailed) {
+        settleUntil = Date.now() + againPause(typingPace());
+        continue;
+      }
     }
     if (sentAnswer || (!myTurn() && !handed)) {
       const nextStatus = sentAnswer
@@ -1141,6 +1260,121 @@ function saveLibrary() {
   chrome.storage.local.set({ mahoraLibrary: state.library }).catch(() => stopExtension());
 }
 
+function namesFromLines(text) {
+  const seen = new Set();
+  const list = [];
+  for (const line of String(text || "").split(/\n+/)) {
+    const clean = libraryName(line);
+    const key = norm(clean);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    list.push(clean);
+  }
+  return list;
+}
+
+function evictCheapest(entry) {
+  const victim = TIERS.map((tier) => tier.id).find((id) => (entry.tiers[id] || []).length > (TIER_RESERVE[id] || 0));
+  if (victim) entry.tiers[victim].shift();
+}
+
+function makeRoom(entry, tierId) {
+  const list = entry.tiers[tierId] || [];
+  if (list.length > LIBRARY_PER_TIER) evictCheapest(entry);
+}
+
+function settleEntry(entry) {
+  const order = ["krillion", "deepcut", "rare", "schooler", "plankton"];
+  for (const id of order) {
+    let extra = (entry.tiers[id] || []).length - LIBRARY_PER_TIER;
+    while (extra > 0) {
+      evictCheapest(entry);
+      extra -= 1;
+    }
+  }
+}
+
+function refreshLibraryPack(prompt) {
+  if (norm(state.prompt) !== norm(prompt) || state.pack?.source !== "Library") return;
+  const entry = findLibrary(prompt);
+  state.pack = entry ? packFrom(entry) : { ok: false, error: "That category was removed from the library." };
+  state.baseOrder = state.ascOrder = state.streamOrder = null;
+  state.guessOrder = null;
+}
+
+function storeLibrary(previousKey, promptText, tiers) {
+  const cleanPrompt = String(promptText || "").replace(/\s+/g, " ").trim();
+  if (cleanPrompt.length < 2) return "Name the category first.";
+  const key = norm(cleanPrompt);
+  let entry = state.library.find((item) => norm(item.prompt) === key);
+  if (!entry && previousKey) entry = state.library.find((item) => norm(item.prompt) === previousKey);
+  if (!entry) {
+    entry = {
+      prompt: cleanPrompt,
+      topic: "",
+      source: "Edited",
+      tiers: { plankton: [], schooler: [], rare: [], deepcut: [], krillion: [] },
+      at: Date.now(),
+    };
+  }
+  entry.prompt = cleanPrompt;
+  entry.source = "Edited";
+  entry.at = Date.now();
+  entry.tiers = {
+    plankton: tiers.plankton || [],
+    schooler: tiers.schooler || [],
+    rare: tiers.rare || [],
+    deepcut: tiers.deepcut || [],
+    krillion: tiers.krillion || [],
+  };
+  settleEntry(entry);
+  state.library = [entry, ...state.library.filter((item) => item !== entry && norm(item.prompt) !== key && norm(item.prompt) !== previousKey)].slice(0, LIBRARY_CATEGORIES);
+  saveLibrary();
+  refreshLibraryPack(cleanPrompt);
+  if (previousKey && previousKey !== key) refreshLibraryPack(previousKey);
+  state.libraryKey = key;
+  state.libraryDraft = null;
+  return "";
+}
+
+let skipLibraryDraft = false;
+
+function rememberLibraryDraft() {
+  if (skipLibraryDraft) {
+    skipLibraryDraft = false;
+    return;
+  }
+  if (!shadow || !state.libraryKey) return;
+  const prompt = shadow.querySelector("input.library-prompt");
+  if (!prompt) return;
+  const tiers = {};
+  for (const tier of TIERS) tiers[tier.id] = [];
+  shadow.querySelectorAll("input.library-entry").forEach((input) => {
+    const tier = input.dataset.tier;
+    const index = Number(input.dataset.index);
+    if (!tiers[tier] || !Number.isInteger(index)) return;
+    tiers[tier][index] = input.value;
+  });
+  state.libraryDraft = { key: state.libraryKey, prompt: prompt.value, tiers };
+}
+
+function commitLibraryEntries(entry) {
+  for (const tier of TIERS) {
+    const seen = new Set();
+    entry.tiers[tier.id] = (entry.tiers[tier.id] || []).filter((name) => {
+      const clean = String(name || "").replace(/\s+/g, " ").trim();
+      const key = norm(clean);
+      if (!key || clean.length < 2 || clean.length > 60 || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).map((name) => String(name).replace(/\s+/g, " ").trim());
+  }
+  entry.source = "Edited";
+  entry.at = Date.now();
+  saveLibrary();
+  refreshLibraryPack(entry.prompt);
+}
+
 function findLibrary(prompt) {
   const key = norm(prompt);
   return state.library.find((entry) => norm(entry.prompt) === key) || null;
@@ -1171,9 +1405,78 @@ function tierFromBubble(node) {
   return TIERS.some((tier) => tier.id === id) ? id : "";
 }
 
-function rememberHeard(prompt, answer, tierId) {
+function addToPrompt(answer, tierId) {
   const clean = String(answer || "").replace(/\s+/g, " ").trim();
-  if (!prompt || !tierId || clean.length < 2 || clean.length > 60) return false;
+  if (!state.prompt) return "No category on screen yet.";
+  if (!TIERS.some((tier) => tier.id === tierId)) tierId = "schooler";
+  if (clean.length < 2 || clean.length > 60) return "Enter an answer.";
+  rememberHeard(state.prompt, clean, tierId);
+  const inPack = !!(state.pack?.ok && (state.pack.tiers[tierId] || []).some((name) => norm(name) === norm(clean)));
+  if (inPack) return "Already in this category.";
+  if (state.pack?.ok) {
+    const list = state.pack.tiers[tierId] || (state.pack.tiers[tierId] = []);
+    list.push(clean);
+  } else {
+    const entry = findLibrary(state.prompt);
+    if (entry) state.pack = packFrom(entry);
+  }
+  const item = { answer: clean, tier: tierId };
+  for (const key of ["baseOrder", "ascOrder", "streamOrder"]) {
+    const order = state[key];
+    if (!Array.isArray(order) || !order.length) continue;
+    if (order.some((row) => norm(row.answer) === norm(clean))) continue;
+    order.push(item);
+  }
+  return "";
+}
+
+function visibleAnswers() {
+  const seen = new Set();
+  document.querySelectorAll(".pf-say").forEach((node) => {
+    if (node.classList.contains("caret")) return;
+    const key = norm(node.textContent);
+    if (key) seen.add(key);
+  });
+  return seen;
+}
+
+function learnPack(prompt, pack) {
+  if (!prompt || norm(prompt) !== norm(state.prompt) || !pack?.tiers) return;
+  const key = norm(prompt);
+  let entry = state.library.find((item) => norm(item.prompt) === key);
+  if (!entry) {
+    entry = {
+      prompt,
+      topic: pack.topic || "",
+      source: pack.source || "Generated",
+      tiers: { plankton: [], schooler: [], rare: [], deepcut: [], krillion: [] },
+      at: Date.now(),
+    };
+  }
+  let added = false;
+  for (const tier of TIERS) {
+    const list = entry.tiers[tier.id] || (entry.tiers[tier.id] = []);
+    for (const name of pack.tiers[tier.id] || []) {
+      const clean = libraryName(name);
+      const nameKey = norm(clean);
+      if (!nameKey) continue;
+      const owned = TIERS.some((other) => (entry.tiers[other.id] || []).some((item) => sameAnswer(item, clean) || sameAnswer(item, name)));
+      if (owned) continue;
+      list.push(clean);
+      added = true;
+      makeRoom(entry, tier.id);
+    }
+  }
+  if (!added) return;
+  entry.at = Date.now();
+  entry.source = pack.source || entry.source || "Generated";
+  state.library = [entry, ...state.library.filter((item) => item !== entry)].slice(0, LIBRARY_CATEGORIES);
+  saveLibrary();
+}
+
+function rememberHeard(prompt, answer, tierId) {
+  const clean = libraryName(answer);
+  if (!prompt || !tierId || !clean) return false;
   const key = norm(prompt);
   let entry = state.library.find((item) => norm(item.prompt) === key);
   if (!entry) {
@@ -1186,12 +1489,12 @@ function rememberHeard(prompt, answer, tierId) {
     };
   }
   const list = entry.tiers[tierId] || (entry.tiers[tierId] = []);
-  if (list.some((name) => norm(name) === norm(clean))) return false;
+  if (list.some((name) => sameAnswer(name, clean) || sameAnswer(name, answer))) return false;
   list.push(clean);
-  if (list.length > 40) list.splice(0, list.length - 40);
+  makeRoom(entry, tierId);
   entry.source = "Said";
   entry.at = Date.now();
-  state.library = [entry, ...state.library.filter((item) => item !== entry)].slice(0, 200);
+  state.library = [entry, ...state.library.filter((item) => item !== entry)].slice(0, LIBRARY_CATEGORIES);
   saveLibrary();
   return true;
 }
@@ -1203,7 +1506,7 @@ function harvestOthers() {
   if (entry && state.pack?.source === "Library") {
     state.pack = packFrom(entry);
     for (const tier of TIERS) {
-      state.pack.tiers[tier.id] = state.pack.tiers[tier.id].filter((name) => !state.said.has(norm(name)) && !state.wrong.has(norm(name)));
+      state.pack.tiers[tier.id] = state.pack.tiers[tier.id].filter((name) => !alreadySaid(name));
     }
   }
   return true;
@@ -1264,6 +1567,25 @@ function css() {
       width: 100%; box-sizing: border-box; background: #161b26; color: #e7e1d6;
       border: 1px solid #2c3344; border-radius: 4px; padding: 4px 6px; font: inherit;
     }
+    .library { display: flex; flex-direction: column; gap: 6px; padding: 6px; }
+    .library .tier-label { margin: 4px 0 0; font-size: 10px; }
+    .library input, .library textarea {
+      width: 100%; box-sizing: border-box; background: #161b26; color: #e7e1d6;
+      border: 1px solid #2c3344; border-radius: 4px; padding: 4px 6px; font: inherit;
+    }
+    .library textarea { min-height: 48px; resize: vertical; }
+    .lib-back { display: flex; gap: 6px; align-items: center; }
+    .lib-back button.more { flex: none; padding: 4px 8px; }
+    .lib-entry { display: flex; gap: 4px; align-items: center; }
+    .lib-entry input { flex: 1; min-width: 0; }
+    .lib-entry select, .lib-entry button.more {
+      flex: none; background: #161b26; color: #e7e1d6; border: 1px solid #2c3344;
+      border-radius: 4px; font: inherit; padding: 4px;
+    }
+    .lib-entry select { width: 78px; }
+    .lib-entry button.more { padding: 4px 6px; }
+    .add-answer { padding: 0 6px 6px; }
+    .add-answer button.go { flex: none; padding: 4px 8px; }
     .scroll { overflow: auto; flex: 1 1 auto; min-height: 96px; }
     .advanced { flex: none; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid #2a261c; }
     .advanced > button.choice { margin: 6px 8px; text-align: center; }
@@ -1298,11 +1620,200 @@ function button(className, text) {
   return node;
 }
 
+function libraryBlock() {
+  const box = document.createElement("div");
+  box.className = "library";
+  if (!state.libraryKey) {
+    const add = button("go", "New category");
+    add.addEventListener("click", () => {
+      state.libraryKey = "new";
+      state.libraryDraft = null;
+      render();
+    });
+    box.appendChild(add);
+    if (!state.library.length) {
+      const empty = document.createElement("p");
+      empty.className = "meta";
+      empty.textContent = "Nothing saved yet. Heard answers land here, or add a category.";
+      box.appendChild(empty);
+      return box;
+    }
+    for (const entry of state.library) {
+      const count = TIERS.reduce((sum, tier) => sum + ((entry.tiers && entry.tiers[tier.id] || []).length), 0);
+      const node = button("answer", "");
+      const label = document.createElement("b");
+      label.textContent = entry.prompt || "Untitled";
+      const tag = document.createElement("em");
+      tag.textContent = String(count);
+      node.append(label, tag);
+      node.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const scroller = shadow?.querySelector(".scroll");
+        if (scroller) state.libraryScroll = scroller.scrollTop;
+        state.libraryKey = norm(entry.prompt);
+        state.libraryDraft = null;
+        render();
+      });
+      box.appendChild(node);
+    }
+    return box;
+  }
+  const entry = state.libraryKey === "new" ? null : findLibrary(state.libraryKey);
+  const draft = state.libraryDraft && state.libraryDraft.key === state.libraryKey ? state.libraryDraft : null;
+  const head = document.createElement("div");
+  head.className = "lib-back";
+  const back = button("more", "←");
+  back.title = "Back to library";
+  back.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    state.libraryKey = "";
+    state.libraryDraft = null;
+    render();
+  });
+  head.appendChild(back);
+  const prompt = document.createElement("input");
+  prompt.type = "text";
+  prompt.className = "library-prompt";
+  prompt.placeholder = "Category";
+  prompt.value = draft ? draft.prompt : (entry && entry.prompt) || "";
+  head.appendChild(prompt);
+  box.appendChild(head);
+  const lists = {};
+  for (const tier of TIERS) {
+    const saved = entry && entry.tiers && entry.tiers[tier.id];
+    lists[tier.id] = draft && Array.isArray(draft.tiers[tier.id])
+      ? draft.tiers[tier.id]
+      : Array.isArray(saved) ? saved.slice() : [];
+  }
+  for (const tier of TIERS) {
+    const label = document.createElement("p");
+    label.className = "tier-label";
+    label.textContent = tier.label;
+    label.style.color = tier.color;
+    box.appendChild(label);
+    lists[tier.id].forEach((name, index) => {
+      const row = document.createElement("div");
+      row.className = "lib-entry";
+      const field = document.createElement("input");
+      field.type = "text";
+      field.className = "library-entry";
+      field.dataset.tier = tier.id;
+      field.dataset.index = String(index);
+      field.value = name;
+      field.spellcheck = false;
+      if (state.libraryFocus === tier.id && !String(name || "").trim() && index === lists[tier.id].length - 1) {
+        state.libraryFocus = "";
+        queueMicrotask(() => field.focus());
+      }
+      const tierPick = document.createElement("select");
+      for (const choice of TIERS) {
+        const option = document.createElement("option");
+        option.value = choice.id;
+        option.textContent = choice.label;
+        if (choice.id === tier.id) option.selected = true;
+        tierPick.appendChild(option);
+      }
+      const remove = button("more", "×");
+      remove.title = "Remove";
+      const commit = () => {
+        const current = findLibrary(state.libraryKey);
+        if (!current) return;
+        const clean = field.value.replace(/\s+/g, " ").trim();
+        const from = current.tiers[tier.id] || (current.tiers[tier.id] = []);
+        const destination = tierPick.value;
+        if (!clean || clean.length < 2 || clean.length > 60) from.splice(index, 1);
+        else if (destination !== tier.id) {
+          from.splice(index, 1);
+          const next = current.tiers[destination] || (current.tiers[destination] = []);
+          if (!next.some((item) => norm(item) === norm(clean))) next.push(clean);
+        } else from[index] = clean;
+        commitLibraryEntries(current);
+        state.libraryDraft = null;
+        skipLibraryDraft = true;
+        render();
+      };
+      field.addEventListener("change", commit);
+      tierPick.addEventListener("change", commit);
+      remove.addEventListener("click", () => {
+        field.value = "";
+        commit();
+      });
+      row.append(field, tierPick, remove);
+      box.appendChild(row);
+    });
+    const add = button("more", "Add " + tier.label);
+    add.addEventListener("click", () => {
+      const current = entry || findLibrary(state.libraryKey);
+      if (!current) {
+        const tiers = {};
+        for (const item of TIERS) tiers[item.id] = lists[item.id].map((value) => String(value || "").replace(/\s+/g, " ").trim()).filter((value) => value.length >= 2);
+        tiers[tier.id] = [...(tiers[tier.id] || []), ""];
+        const error = storeLibrary(state.libraryKey === "new" ? "" : state.libraryKey, prompt.value, tiers);
+        if (error) {
+          state.status = error;
+          render();
+          return;
+        }
+      } else {
+        const list = current.tiers[tier.id] || (current.tiers[tier.id] = []);
+        list.push("");
+      }
+      state.libraryFocus = tier.id;
+      state.libraryDraft = null;
+      skipLibraryDraft = true;
+      render();
+    });
+    box.appendChild(add);
+  }
+  const save = button("go", "Save category");
+  save.addEventListener("click", () => {
+    const tiers = {};
+    for (const tier of TIERS) {
+      tiers[tier.id] = lists[tier.id].map((value) => String(value || "").replace(/\s+/g, " ").trim()).filter((value) => value.length >= 2 && value.length <= 60);
+    }
+    shadow.querySelectorAll("input.library-entry").forEach((input) => {
+      const clean = input.value.replace(/\s+/g, " ").trim();
+      if (!tiers[input.dataset.tier]) return;
+      const index = Number(input.dataset.index);
+      if (clean.length >= 2 && clean.length <= 60) tiers[input.dataset.tier][index] = clean;
+      else tiers[input.dataset.tier][index] = "";
+    });
+    for (const tier of TIERS) tiers[tier.id] = tiers[tier.id].filter((value) => value && value.length >= 2);
+    const previous = state.libraryKey === "new" ? "" : state.libraryKey;
+    const error = storeLibrary(previous, prompt.value, tiers);
+    state.libraryDraft = null;
+    skipLibraryDraft = true;
+    state.status = error || "Saved " + prompt.value.replace(/\s+/g, " ").trim() + ".";
+    render();
+  });
+  box.appendChild(save);
+  if (entry) {
+    const del = button("more", "Delete category");
+    del.addEventListener("click", () => {
+      const key = norm(entry.prompt);
+      state.library = state.library.filter((item) => norm(item.prompt) !== key);
+      saveLibrary();
+      refreshLibraryPack(entry.prompt);
+      state.libraryKey = "";
+      state.libraryDraft = null;
+      state.status = "Removed " + entry.prompt + ".";
+      render();
+    });
+    box.appendChild(del);
+  }
+  return box;
+}
+
 function render() {
   if (!extensionAlive()) {
     stopExtension();
     return;
   }
+  const libraryList = shadow?.querySelector('.scroll[data-view="list"]');
+  if (libraryList) state.libraryScroll = libraryList.scrollTop;
+  rememberLibraryDraft();
   if (!onParty()) {
     root?.remove();
     root = null;
@@ -1364,7 +1875,7 @@ function render() {
   modes.className = "modes bar";
   for (const [id, label, title] of [
     ["base", "Base", "Base Form. Mostly this tier, with a few from the next. Sends while the puffer faces you."],
-    ["adapted", "Adapted", "Adapted Mode. Deep cuts in a mixed order, then krillions from short to long."],
+    ["adapted", "Adapted", "Adapted Mode. Krillions in a random order, then deep cuts in a random order. The list stays put."],
     ["shadows", "Shadows", "Ten Shadows. Pick a tier, then an answer. You send."],
   ]) {
     const node = button("choice" + (state.mode === id ? " on" : ""), label);
@@ -1416,10 +1927,54 @@ function render() {
   prompt.className = "prompt";
   prompt.textContent = state.prompt || "No category yet.";
   strip.appendChild(prompt);
+  if (state.prompt && !state.libraryOpen) {
+    const row = document.createElement("form");
+    row.className = "lib-entry add-answer";
+    const field = document.createElement("input");
+    field.type = "text";
+    field.placeholder = "Add an answer";
+    field.spellcheck = false;
+    field.autocomplete = "off";
+    const tierPick = document.createElement("select");
+    for (const tier of TIERS) {
+      const option = document.createElement("option");
+      option.value = tier.id;
+      option.textContent = tier.label;
+      if (tier.id === (state.mode === "shadows" ? state.tier : "schooler")) option.selected = true;
+      tierPick.appendChild(option);
+    }
+    const add = button("go", "Add");
+    const submit = () => {
+      const error = addToPrompt(field.value, tierPick.value);
+      state.status = error || "Added " + field.value.replace(/\s+/g, " ").trim() + ".";
+      render();
+    };
+    row.addEventListener("submit", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      submit();
+    });
+    add.addEventListener("click", (event) => {
+      event.preventDefault();
+      submit();
+    });
+    field.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
+    });
+    row.append(field, tierPick, add);
+    strip.appendChild(row);
+  }
 
   const scroll = document.createElement("div");
   scroll.className = "scroll";
-  if (!state.pack) {
+  scroll.dataset.view = state.libraryOpen ? (state.libraryKey ? "entry" : "list") : "";
+  if (state.libraryOpen) {
+    scroll.appendChild(libraryBlock());
+  } else if (!state.pack) {
     const wait = document.createElement("p");
     wait.className = "meta";
     wait.textContent = state.prompt
@@ -1543,6 +2098,12 @@ function render() {
   }
 
   strip.appendChild(scroll);
+  if (scroll.dataset.view === "list") {
+    const top = state.libraryScroll || 0;
+    requestAnimationFrame(() => {
+      scroll.scrollTop = top;
+    });
+  }
 
   const status = document.createElement("p");
   status.className = "status";
@@ -1554,6 +2115,20 @@ function render() {
     src.textContent = state.pack.source;
     strip.appendChild(src);
   }
+  const libraryBar = document.createElement("div");
+  libraryBar.className = "modes bar";
+  const libraryButton = button("choice" + (state.libraryOpen ? " on" : ""), "Library");
+  libraryButton.title = "Open saved categories and edit their answers.";
+  libraryButton.addEventListener("click", () => {
+    state.libraryOpen = !state.libraryOpen;
+    if (!state.libraryOpen) {
+      state.libraryKey = "";
+      state.libraryDraft = null;
+    }
+    render();
+  });
+  libraryBar.appendChild(libraryButton);
+  strip.appendChild(libraryBar);
   strip.appendChild(advancedBlock());
   shadow.appendChild(strip);
 }
@@ -1603,8 +2178,8 @@ function advancedBlock() {
     node.title = !up
       ? label + " is not connected"
       : id === "waves"
-        ? "Sheets, then the library, then a saved model, then an open model"
-        : "Ask " + label + " only";
+        ? "Library, then the sheets, then a saved model, then an open model"
+        : "Library first, then ask " + label;
     node.addEventListener("click", () => {
       if (!up || state.local === id) return;
       state.local = id;
@@ -1706,22 +2281,32 @@ async function scrape(prompt, force) {
   try {
     if (!prompt) return;
     if (!force && state.loading === prompt) return;
-    if (!force && state.scrapeFor === prompt && state.pack?.ok && !state.pack.partial && highCount(state.pack) >= 6) return;
-    state.loading = prompt;
-    state.scrapeFor = prompt;
-    if (norm(state.prompt) !== norm(prompt)) {
+    const changed = norm(state.prompt) !== norm(prompt);
+    if (changed) {
       if (state.prompt) {
         typingAbort += 1;
         state.queued = "";
         blankInput();
       }
+      state.ignore = visibleAnswers();
       state.said = new Set();
       state.wrong = new Set();
       state.burned = new Set();
-      state.baseOrder = state.ascOrder = null;
+      state.baseOrder = state.ascOrder = state.streamOrder = state.guessOrder = null;
+      state.deepSig = "";
+      state.guessPrompt = "";
     }
     state.prompt = prompt;
     state.page = 0;
+    const stored = libraryReady(prompt);
+    if (stored && (changed || !state.pack?.ok)) {
+      state.pack = packFrom(stored);
+      state.status = "From the library.";
+      render();
+    }
+    if (!force && !changed && state.scrapeFor === prompt && state.pack?.ok && !state.pack.partial && highCount(state.pack) >= 6) return;
+    state.loading = prompt;
+    state.scrapeFor = prompt;
     const token = ++scrapeToken;
     if (state.local === "ollama" || state.local === "strata") {
       await scrapeModel(prompt, token, force);
@@ -1749,13 +2334,15 @@ function freshPrompt(token, prompt) {
 
 async function scrapeModel(prompt, token, force) {
   const name = state.local === "strata" ? "Strata" : "Ollama";
-  state.pack = null;
-  state.status = "Asking " + name + "…";
+  const stored = libraryReady(prompt);
+  if (!stored) state.pack = null;
+  state.status = stored ? "From the library. Asking " + name + "…" : "Asking " + name + "…";
   render();
   const pack = await askExtension({ type: "scrape", phase: "ai", prompt, force: !!force });
   if (!freshPrompt(token, prompt)) return;
   state.loading = "";
   state.pack = pack && pack.ok ? pack : pack || { ok: false, error: "No reply from the scraper. Reload the extension." };
+  if (state.pack.ok) learnPack(prompt, state.pack);
   state.status = state.pack.ok ? (state.pack.checked ? "Checked against the sheets." : "Asked " + name + ".") : state.pack.error || "The model did not answer.";
   render();
 }
@@ -1767,29 +2354,37 @@ function privateEngine() {
 }
 
 async function scrapeWaves(prompt, token, force) {
-  state.pack = null;
-  state.status = "Checking the sheets…";
+  const stored = libraryReady(prompt);
+  if (stored) {
+    state.pack = packFrom(stored);
+    state.status = "From the library. Checking the sheets…";
+  } else {
+    state.pack = null;
+    state.status = "Checking the sheets…";
+  }
   render();
   const sheets = await askExtension({ type: "scrape", phase: "sheets", prompt, force: !!force });
   if (!freshPrompt(token, prompt)) return;
   if (!sheets) {
     state.loading = "";
-    state.pack = { ok: false, error: "No reply from the scraper. Reload the extension." };
-    state.status = state.pack.error;
+    if (!stored) {
+      state.pack = { ok: false, error: "No reply from the scraper. Reload the extension." };
+      state.status = state.pack.error;
+    } else state.status = "From the library.";
     render();
     return;
   }
   if (sheets.ok && packCount(sheets) > 0) {
     state.loading = "";
-    state.pack = sheets;
+    learnPack(prompt, sheets);
+    state.pack = stored ? mergeShown(sheets, packFrom(stored)) : sheets;
+    state.baseOrder = state.ascOrder = state.streamOrder = null;
     state.status = "From the published sheets.";
     render();
     return;
   }
-  const stored = libraryReady(prompt);
   if (stored) {
     state.loading = "";
-    state.pack = packFrom(stored);
     state.status = "From the library.";
     render();
     return;
@@ -1804,6 +2399,7 @@ async function scrapeWaves(prompt, token, force) {
     if (saved?.ok && packCount(saved) > 0) {
       state.loading = "";
       state.pack = saved;
+      learnPack(prompt, state.pack);
       state.status = "From " + (saved.source || "a saved model") + ".";
       render();
       return;
@@ -1816,6 +2412,7 @@ async function scrapeWaves(prompt, token, force) {
   state.loading = "";
   if (free?.ok && packCount(free) > 0) {
     state.pack = free;
+    learnPack(prompt, state.pack);
     state.status = "From an open model.";
   } else {
     state.pack = free || { ok: false, error: "No answers found." };
@@ -1896,7 +2493,7 @@ function tick() {
   }
   const heard = harvestOthers();
   if (heard && !state.busy && state.open) {
-    const typingKey = shadow?.activeElement && shadow.activeElement.tagName === "INPUT";
+    const typingKey = shadow?.activeElement && /^(INPUT|TEXTAREA)$/.test(shadow.activeElement.tagName);
     if (!typingKey) render();
   }
   followAfter();
@@ -1975,7 +2572,7 @@ saidObserver = new MutationObserver(() => {
   if (state.busy || !state.open) return;
   cancelAnimationFrame(saidFrame);
   saidFrame = requestAnimationFrame(() => {
-    const typingKey = shadow?.activeElement && shadow.activeElement.tagName === "INPUT";
+    const typingKey = shadow?.activeElement && /^(INPUT|TEXTAREA)$/.test(shadow.activeElement.tagName);
     if (!typingKey) render();
   });
 });

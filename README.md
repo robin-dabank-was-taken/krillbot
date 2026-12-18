@@ -25,12 +25,12 @@ Under **Advanced Settings**, one answer source is selected at a time.
 
 **Waves** tries four steps, and stops as soon as one of them has answers:
 
-1. The published sheets. Those are the [KrillionHQ Daily Dive dataset](https://github.com/StruggleYang/krillion-dataset) (CC BY 4.0) and the full dated lists on krilliongame.com.
-2. The library, for a category the sheets do not have.
+1. The library, so a saved category can be played immediately.
+2. The published sheets, requested as soon as the library is shown, or right away when the library has nothing. Those are the [KrillionHQ Daily Dive dataset](https://github.com/StruggleYang/krillion-dataset) (CC BY 4.0) and the full dated lists on krilliongame.com. Answers you added stay with the sheet list.
 3. A saved key, or Ollama or Strata when one is connected.
 4. An open model. This step runs only when the three above have nothing.
 
-**Ollama** or **Strata** asks only that model. A model that is not running is grayed out.
+**Ollama** or **Strata** uses the library first, then asks only that model. A model that is not running is grayed out.
 
 Ollama listens on `http://127.0.0.1:11434`. On Linux x86_64, from the repo:
 
@@ -51,7 +51,7 @@ On Windows, install from the [Strata releases](https://github.com/Niko1221/Strat
 ## Modes
 
 - **Base Form** mixes the tier it is on with a few answers from the next tier up. Too Clever is not one of those tiers. It sends only while the puffer faces you, then types the next one.
-- **Adapted Mode** shuffles the deep cuts, then sends krillions from shortest to longest, a bit faster.
+- **Adapted Mode** plays krillions in a random order, then deep cuts in a random order, a bit faster.
 - **Ascendant** plays like another player. Each next answer is drawn at 30% plankton, 30% schooler, 20% rare, 15% deep cut, and 5% krillion. It sends while the puffer faces you.
 - **Ten Shadows** shows up to five answers for the tier you clicked last. Clicking one fills the box. You press send.
 
@@ -65,7 +65,7 @@ When the category changes, the answer box is cleared immediately. Typing is a li
 
 **Alt+Shift+R**, or the ↻ button in the header, scrapes the current category again.
 
-Heard answers are still saved and used when a category is missing from the sheets. A wrong answer is dropped. The strip does not list them.
+Heard answers are saved in the library and used first. A wrong answer is dropped. The strip does not list them.
 
 ## Answer sources
 

@@ -399,6 +399,7 @@ function assignTiers(names, counts, explicit) {
     if (bucket < 0) bucket = labels.length - 1;
     tiers[labels[bucket]].push(name);
   });
+  shuffleNames(tiers.deepcut);
   return { tiers, placed };
 }
 
@@ -462,6 +463,7 @@ function parseAiTiers(raw) {
     }
   };
   absorb(data);
+  shuffleNames(tiers.deepcut);
   return tiers;
 }
 
@@ -1499,6 +1501,16 @@ function capSheetNames(tiers) {
   return next;
 }
 
+function shuffleNames(list) {
+  for (let index = list.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    const held = list[index];
+    list[index] = list[swap];
+    list[swap] = held;
+  }
+  return list;
+}
+
 function bucketSelections(rows) {
   const clean = [];
   for (const row of rows || []) {
@@ -1508,7 +1520,7 @@ function bucketSelections(rows) {
     if (!name || name.length > 60 || !Number.isFinite(count) || count < 1) continue;
     clean.push({ name, count });
   }
-  clean.sort((a, b) => a.count - b.count || a.name.localeCompare(b.name));
+  clean.sort((a, b) => a.count - b.count);
   const tiers = emptyTiers();
   const seen = new Set();
   const bands = ["krillion", "deepcut", "rare", "schooler", "plankton"];
@@ -1523,6 +1535,7 @@ function bucketSelections(rows) {
       keepSheetName(tiers[id], seen, item.name);
     }
   });
+  shuffleNames(tiers.deepcut);
   return tiers;
 }
 
@@ -1537,6 +1550,7 @@ function bucketScored(rows) {
     if (!id || tiers[id].length >= 12) continue;
     keepSheetName(tiers[id], seen, name);
   }
+  shuffleNames(tiers.deepcut);
   return tiers;
 }
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mahorabot",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Side strip for Krillion Puffer Party. Scrapes the web for the category, plus a “category krillion” search for extra ideas.",
   "permissions": ["storage"],
   "host_permissions": ["https://*/*", "http://*/*", "http://127.0.0.1:11434/*", "http://localhost:11434/*", "http://127.0.0.1:8080/*", "http://localhost:8080/*"],
